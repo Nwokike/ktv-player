@@ -34,6 +34,11 @@ class AdService:
 
     @classmethod
     def _cooldown_ready(cls) -> bool:
+        # 0.0 is the "never shown" sentinel. Comparing it directly against
+        # time.monotonic() made the first ad skip for a minute on a freshly
+        # booted device/CI runner, where monotonic() can still be < 60.
+        if cls._last_interstitial_at <= 0.0:
+            return True
         return (
             time.monotonic() - cls._last_interstitial_at
             >= cls.INTERSTITIAL_MIN_INTERVAL_SEC
