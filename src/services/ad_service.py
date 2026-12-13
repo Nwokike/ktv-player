@@ -23,9 +23,9 @@ class AdService:
     INTERSTITIAL_ID = "ca-app-pub-5679949845754640/8701238822"
     NATIVE_ID = "ca-app-pub-5679949845754640/3451279517"
     # One global cooldown, armed only by a successful show. KTV's owner
-    # policy is 60 s; rapid channel zaps and next/previous taps never
-    # stack ads, and an episode that merely ended never triggers one.
-    INTERSTITIAL_MIN_INTERVAL_SEC = 60.0
+    # policy is 30 s; rapid starts never stack ads, and an episode that
+    # merely ended never triggers one.
+    INTERSTITIAL_MIN_INTERVAL_SEC = 30.0
     _last_interstitial_at: float = 0.0
 
     @classmethod
@@ -57,6 +57,10 @@ class AdService:
         # a failed consent call is not a denial.
         self._can_request_ads: bool = True
         self._shown_interstitial = None
+        self._fresh_pending = False
+        self._fresh_queued_at = 0.0
+        self._fresh_ad = None
+        self._generation = 0
         self._consent_manager = None
         self._is_shutting_down: bool = False
 
@@ -220,6 +224,9 @@ class AdService:
             return None
 
     async def preload_interstitial(self, on_close: Callable | None = None):
+        if self._is_shutting_down:
+            logger.debug("Preload skipped: ad service is shutting down")
+            return
         self._on_interstitial_close = on_close
         self._ad_loaded_event = asyncio.Event()
         try:
@@ -279,6 +286,7 @@ class AdService:
     async def close(self):
         """Cancel pending retries and release resources."""
         self._is_shutting_down = True
+        self._generation += 1
         for ad in (self.interstitial, self._shown_interstitial):
             if ad is not None:
                 _release_service(self.page.services, ad)
@@ -287,15 +295,40 @@ class AdService:
             retry.cancel()
         self.interstitial = None
         self._shown_interstitial = None
+        self._fresh_pending = False
+        self._fresh_ad = None
+        self._ad_loaded_event = None
+        self._ad_closed_event = None
+        self._on_interstitial_close = None
 
     async def _handle_close(self, e):
+        closed = getattr(e, "control", None)
+        if closed is None:
+            logger.debug("Ignoring interstitial close without an ad identity")
+            return
+        if self._shown_interstitial is not closed:
+            # A stale close from an older ad must not clear a newer ref/gate.
+            if self._fresh_ad is closed:
+                self._fresh_pending = False
+                self._fresh_ad = None
+            if self.interstitial is closed:
+                self.interstitial = None
+            return
+
         logger.info("Interstitial ad closed by user")
-        _release_service(self.page.services, self._shown_interstitial)
-        self._shown_interstitial = None
-        self.interstitial = None
+        if self._shown_interstitial is not None:
+            _release_service(self.page.services, self._shown_interstitial)
+            self._shown_interstitial = None
+        if self.interstitial is closed:
+            self.interstitial = None
+        if self._fresh_ad is closed:
+            self._fresh_pending = False
+            self._fresh_ad = None
 
         if self._ad_closed_event is not None:
             self._ad_closed_event.set()
+        if self._is_shutting_down:
+            return
 
         if self._on_interstitial_close:
             if asyncio.iscoroutinefunction(self._on_interstitial_close):
@@ -309,7 +342,16 @@ class AdService:
             on_close=self._on_interstitial_close,
         )
 
-    async def show_interstitial(self, load_timeout: float = 5.0) -> bool:
+    async def show_interstitial(self) -> bool:
+        """Show or queue an interstitial; never wait for it to close.
+
+        Same shape as Sherlock/Proot: a preloaded ad shows now, otherwise a
+        fresh ad shows itself on load. The 30s cooldown is stamped only from
+        the native `on_open` callback, once per successful show.
+        """
+        if self._is_shutting_down:
+            logger.debug("Interstitial skipped: ad service is shutting down")
+            return False
         if not _HAS_FLET_ADS or state.is_premium or not self.page.platform.is_mobile():
             return False
         if not self._cooldown_ready():
@@ -318,138 +360,120 @@ class AdService:
                 time.monotonic() - self._last_interstitial_at,
             )
             return False
-
-        # If we have a preloaded ad, wait for it to actually finish loading.
-        # Only this acquisition phase is capped by load_timeout; an ad that
-        # is already displayed gets its normal close wait.
-        if self.interstitial:
-            if self._ad_loaded_event and not self._ad_loaded_event.is_set():
-                logger.info("Waiting for interstitial ad to finish loading...")
-                try:
-                    await asyncio.wait_for(
-                        self._ad_loaded_event.wait(), timeout=load_timeout
-                    )
-                except TimeoutError:
-                    logger.warning(
-                        "Preloaded ad not ready within %.0fs; skipping this pre-roll",
-                        load_timeout,
-                    )
-                    _release_service(self.page.services, self.interstitial)
-                    self.interstitial = None
-                    return False
-
-            # Ad finished loading successfully — show it
-            if self.interstitial:
-                try:
-                    logger.info("Showing preloaded interstitial ad...")
-                    # Strong ref until on_close: without it Flet's service GC
-                    # can unregister the ad mid-display.
-                    self._shown_interstitial = self.interstitial
-                    self._ad_closed_event = asyncio.Event()
-                    await self.interstitial.show()
-                    try:
-                        await asyncio.wait_for(
-                            self._ad_closed_event.wait(), timeout=60.0
-                        )
-                    except TimeoutError:
-                        logger.warning(
-                            "Timed out waiting for preloaded interstitial ad to close",
-                        )
-                    return True
-                except Exception:
-                    logger.exception("Failed to show preloaded interstitial ad")
-                    if self._ad_closed_event is not None:
-                        self._ad_closed_event.set()
-                    _release_service(self.page.services, self.interstitial)
-                    self.interstitial = None
+        gen = self._generation
+        if self._fresh_pending:
+            if time.monotonic() - self._fresh_queued_at < 30.0:
+                logger.debug("Fresh interstitial still pending; not queuing another")
+                return False
+            # A load that never reports back must not wedge the gate forever.
+            self._fresh_pending = False
+            stale = self._fresh_ad
+            if stale is not None:
+                _release_service(self.page.services, stale)
+                if self._shown_interstitial is stale:
                     self._shown_interstitial = None
+            self._fresh_ad = None
 
-        # If no ad is preloaded (or it failed), load and show a fresh ad on-demand
-        logger.info("No preloaded ad ready. Loading fresh ad on-demand...")
-        ad_closed = asyncio.Event()
-        ad_shown_event = asyncio.Event()
-        ad_shown = False
-        cancelled = False
+        if self.interstitial is not None:
+            ad_to_show = self.interstitial
+            self.interstitial = None
+            if self._is_shutting_down or gen != self._generation:
+                _release_service(self.page.services, ad_to_show)
+                return False
+            # Strong ref until on_close: without it Flet's service GC can
+            # unregister the ad mid-display.
+            if (
+                self._shown_interstitial is not None
+                and self._shown_interstitial is not ad_to_show
+            ):
+                _release_service(self.page.services, self._shown_interstitial)
+            self._shown_interstitial = ad_to_show
+            try:
+                if self._is_shutting_down or gen != self._generation:
+                    _release_service(self.page.services, ad_to_show)
+                    if self._shown_interstitial is ad_to_show:
+                        self._shown_interstitial = None
+                    return False
+                logger.info("Showing preloaded interstitial ad...")
+                await ad_to_show.show()
+                # The preloaded ad's on_open already stamped the cooldown.
+                return True
+            except Exception:
+                logger.exception("Failed to show preloaded interstitial ad")
+                if self._shown_interstitial is ad_to_show:
+                    self._shown_interstitial = None
+                _release_service(self.page.services, ad_to_show)
+                return False
+            finally:
+                self.page.run_task(self.preload_interstitial)
 
-        async def show_on_load(e):
-            nonlocal ad_shown
-            if cancelled:
-                # The load finished after the 5s acquisition cap. Never pop a
-                # late ad over already-started video.
-                _release_service(self.page.services, fresh_ad)
-                ad_closed.set()
+        async def _show(e):
+            ad = e.control
+            if self._is_shutting_down or gen != self._generation:
+                if self._shown_interstitial is ad:
+                    self._shown_interstitial = None
+                _release_service(self.page.services, ad)
+                if self._fresh_ad is ad:
+                    self._fresh_pending = False
+                    self._fresh_ad = None
                 return
             try:
                 logger.info("On-demand interstitial ad loaded. Showing now...")
-                ad_shown = True
-                ad_shown_event.set()
-                await fresh_ad.show()
+                await ad.show()
+                # The fresh ad's on_open stamps the 30s cooldown.
             except Exception:
                 logger.exception("Failed to show on-demand ad")
-                ad_closed.set()
+                if self._shown_interstitial is ad:
+                    self._shown_interstitial = None
+                _release_service(self.page.services, ad)
+            finally:
+                if self._fresh_ad is ad:
+                    self._fresh_pending = False
+                    self._fresh_ad = None
 
-        def handle_error(e):
+        def _on_error(e):
             err = e.data if hasattr(e, "data") else str(e)
             logger.error("On-demand ad error: %s", err)
-            ad_closed.set()
-            ad_shown_event.set()
+            failed = getattr(e, "control", None)
+            if failed is None:
+                logger.debug("Ignoring ad error without an ad identity")
+                return
+            _release_service(self.page.services, failed)
+            if self._shown_interstitial is failed:
+                self._shown_interstitial = None
+            if self._fresh_ad is failed:
+                self._fresh_pending = False
+                self._fresh_ad = None
 
-        def handle_close(e):
-            logger.info("On-demand ad closed by user")
-            _release_service(
-                self.page.services, getattr(self, "_shown_interstitial", None)
-            )
-            self._shown_interstitial = None
-            ad_closed.set()
-            ad_shown_event.set()
-            # Start preloading a new background ad for the next playback session
-            self.page.run_task(self.preload_interstitial)
-
+        if self._is_shutting_down or gen != self._generation:
+            return False
         try:
             fresh_ad = fta.InterstitialAd(
                 unit_id=self.get_interstitial_unit_id(),
-                on_load=show_on_load,
-                on_error=handle_error,
+                on_load=lambda e: self.page.run_task(_show, e),
+                on_error=_on_error,
                 on_open=lambda e: self._mark_shown(),
-                on_close=handle_close,
+                on_close=self._handle_close,
             )
-            if fresh_ad not in self.page.services:
-                self.page.services.append(fresh_ad)
-            self._shown_interstitial = fresh_ad
-            # Cap only the wait for the ad to load and start showing. If it
-            # does show, playback waits for the user to close it normally.
-            shown_task = asyncio.create_task(ad_shown_event.wait())
-            closed_task = asyncio.create_task(ad_closed.wait())
-            try:
-                await asyncio.wait(
-                    {shown_task, closed_task},
-                    timeout=load_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                for task in (shown_task, closed_task):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(shown_task, closed_task, return_exceptions=True)
-            if not ad_shown:
-                cancelled = True
-                logger.warning(
-                    "Timed out waiting %.0fs for on-demand interstitial ad",
-                    load_timeout,
-                )
-                _release_service(self.page.services, fresh_ad)
-                self._shown_interstitial = None
-                return False
-            try:
-                await asyncio.wait_for(ad_closed.wait(), timeout=60.0)
-            except TimeoutError:
-                logger.warning(
-                    "Timed out waiting for on-demand interstitial ad to close"
-                )
-            return True
         except Exception:
             logger.exception("Failed to create on-demand interstitial ad")
             return False
+        if self._is_shutting_down or gen != self._generation:
+            _release_service(self.page.services, fresh_ad)
+            return False
+        if (
+            self._shown_interstitial is not None
+            and self._shown_interstitial is not fresh_ad
+        ):
+            _release_service(self.page.services, self._shown_interstitial)
+        self._shown_interstitial = fresh_ad
+        self._fresh_ad = fresh_ad
+        if fresh_ad not in self.page.services:
+            self.page.services.append(fresh_ad)
+        self._fresh_pending = True
+        self._fresh_queued_at = time.monotonic()
+        logger.info("On-demand interstitial queued; it will show on load")
+        return True
 
 
 def _release_service(services: list, item) -> None:

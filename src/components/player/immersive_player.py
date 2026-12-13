@@ -179,6 +179,7 @@ class ImmersivePlayer(ft.Stack):
         self.control_session = control_session
         self.from_deep_link = from_deep_link
         self._heartbeat_task: asyncio.Task | None = None
+        self._ad_task: asyncio.Task | None = None
 
         # Quality / audio-track switching (HLS proxy manifest pinning)
         self.hls_proxy = hls_proxy
@@ -425,6 +426,9 @@ class ImmersivePlayer(ft.Stack):
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
+        if self._ad_task is not None and not self._ad_task.done():
+            self._ad_task.cancel()
+            self._ad_task = None
         # Save position if not already saved
         if self.source_url and self._last_duration > 0 and self._last_position > 3:
             pos_sec = self._last_position
@@ -729,14 +733,11 @@ class ImmersivePlayer(ft.Stack):
         # never be a dead end, not even during the pre-roll ad.
         self._show_progress("Loading stream...")
 
-        # Show interstitial ad before playback. AdService caps only the
-        # load/acquisition wait (5s); an ad that actually opens is closed by
-        # the user before playback starts.
-        if self.ad_service and not self._is_closing:
-            try:
-                await self.ad_service.show_interstitial()
-            except Exception as ex:
-                logger.warning("Ad skipped due to error: %s", ex)
+        # Playback starts immediately. The interstitial is requested after
+        # video.play() and runs in the background; it may appear while the
+        # video is already playing. Nothing waits for an ad.
+        if self._is_closing:
+            return
 
         if self._is_closing:
             logger.info("Playback cancelled — player closed during ad")
@@ -773,6 +774,7 @@ class ImmersivePlayer(ft.Stack):
             ]
             self.video.update()
             await self.video.play()
+            self._start_post_playback_ad()
             self._start_watchdog()
             playing = await self.video.is_playing()
             if playing:
@@ -789,6 +791,22 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
+
+    def _start_post_playback_ad(self) -> None:
+        """Request the interstitial after the video has started.
+
+        Runs in the background: a preloaded ad appears immediately, an
+        on-demand ad appears when it arrives, and the video never waits for
+        either. The 30s cooldown and AdService's pending-load guard prevent
+        rapid starts from stacking ads.
+        """
+        ad = self.ad_service
+        if ad is None or self._is_closing:
+            return
+        try:
+            self._ad_task = self.page.run_task(ad.show_interstitial)
+        except Exception:
+            logger.debug("post-playback interstitial not scheduled", exc_info=True)
 
     async def _cycle_speed(self):
         from components.player.handlers import cycle_speed
