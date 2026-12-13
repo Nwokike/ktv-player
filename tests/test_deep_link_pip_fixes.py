@@ -286,7 +286,8 @@ class TestDeepLinkCloseExitsToCaller:
     @pytest.mark.asyncio
     async def test_ktv_deep_link_uses_view_confirm_pop(self, fake_page):
         """Flet 1.1.4 delivers system Back through the player view's
-        on_confirm_pop; the old blank underlay is gone."""
+        on_confirm_pop; the shell is only cleared after the player view is
+        constructed."""
         controller = main_mod.AppController(fake_page)
         import base64
 
@@ -299,9 +300,23 @@ class TestDeepLinkCloseExitsToCaller:
         with mock.patch.object(controller, "_handle_deep_link") as dl:
             await controller.route_change()
 
-        assert state.is_deep_link_launch is True
+        assert state.is_deep_link_launch is False
         dl.assert_called_once_with(fake_page.route)
-        assert fake_page.views == []  # no blank underlay is installed
+        assert [v.route for v in fake_page.views] == ["/"]
+
+    def test_handle_deep_link_uses_player_only(self, fake_page):
+        """The deep-link path defers its shell clear to _do_play_stream."""
+        controller = main_mod.AppController(fake_page)
+        import base64
+
+        encoded = (
+            base64.urlsafe_b64encode(b"http://example.com/a.m3u8").decode().rstrip("=")
+        )
+        controller._handle_deep_link(f"ktv://play?url={encoded}")
+
+        fn, args, _kwargs = fake_page._run_task_calls[-1]
+        assert fn == controller.play_stream
+        assert args[6] is True  # player_only
 
     @pytest.mark.asyncio
     async def test_absolute_file_path_opens_player_only(self, fake_page):
@@ -320,13 +335,27 @@ class TestDeepLinkCloseExitsToCaller:
             assert fn == controller.open_external_media
             await fn(*args)
 
-        assert state.is_deep_link_launch is True
-        assert fake_page.views == []
         play.assert_awaited_once()
         played = play.await_args.args[0]
         assert played.endswith(".mkv")
         assert "%5B" not in played
         assert played.endswith("[9jaRocks.Com].mkv")
+        assert play.await_args.kwargs["player_only"] is True
+        assert play.await_args.args[4] is True  # from_deep_link
+
+    @pytest.mark.asyncio
+    async def test_external_open_while_busy_leaves_shell_intact(self, fake_page):
+        """A duplicate external open during an in-flight play must not clear
+        the shell before play_stream refuses it."""
+        controller = main_mod.AppController(fake_page)
+        controller._play_lock = asyncio.Lock()
+        fake_page.views = [SimpleNamespace(route="/")]
+
+        async with controller._play_lock:
+            await controller.open_external_media("/storage/emulated/0/Download/a.mkv")
+
+        assert fake_page.views != []
+        assert state.is_deep_link_launch is False
 
     @pytest.mark.asyncio
     async def test_stop_branch_routes_through_awaited_close_save(self, fake_page):

@@ -566,6 +566,7 @@ class AppController:
         headers: dict | None = None,
         from_deep_link: bool = False,
         extras: dict | None = None,
+        player_only: bool = False,
     ):
         if not self._play_lock:
             self._play_lock = asyncio.Lock()
@@ -580,7 +581,7 @@ class AppController:
             logger.info("play_stream: %s", url)
             try:
                 await self._do_play_stream(
-                    url, title, referer, headers, from_deep_link, extras
+                    url, title, referer, headers, from_deep_link, extras, player_only
                 )
             except Exception:
                 logger.exception("play_stream failed for %s", url)
@@ -594,6 +595,7 @@ class AppController:
         headers: dict | None = None,
         from_deep_link: bool = False,
         extras: dict | None = None,
+        player_only: bool = False,
     ):
         if not _is_valid_play_url(url):
             logger.warning("play_stream called with invalid URL: %s", url)
@@ -711,6 +713,14 @@ class AppController:
             except Exception:
                 logger.debug("player close funnel failed", exc_info=True)
 
+        if player_only:
+            # External ACTION_VIEW open: only now that the player view is
+            # constructed is it safe to drop the shell. A duplicate/locked
+            # play or a constructor failure leaves the dashboard intact
+            # instead of an empty view stack.
+            state.is_deep_link_launch = True
+            self.page.views.clear()
+
         # Deep-linked players are the only view (the shell was cleared at
         # the deep-link launch) — closing them exits to the caller app.
         self._deep_link_open = from_deep_link
@@ -803,9 +813,15 @@ class AppController:
             return
 
         logger.info("External media open: %s", candidate)
-        state.is_deep_link_launch = True
-        self.page.views.clear()
-        await self.play_stream(candidate, title, None, None, True)
+        await self.play_stream(
+            candidate,
+            title,
+            None,
+            None,
+            True,
+            None,
+            player_only=True,
+        )
 
     # --- Deep Link ---
 
@@ -816,8 +832,11 @@ class AppController:
         extras = parse_playback_extras(route)
         if url:
             logger.info("Deep link URL valid, launching play_stream")
+            # player_only: the shell is cleared inside _do_play_stream only
+            # after the player view exists, so a locked/duplicate launch or a
+            # constructor failure cannot leave an empty view stack.
             self.page.run_task(
-                self.play_stream, url, title, referer, headers, True, extras
+                self.play_stream, url, title, referer, headers, True, extras, True
             )
 
     # --- Routing ---
@@ -863,12 +882,10 @@ class AppController:
 
                 notify_error("This link is invalid or has no playable URL.")
                 return
-            logger.info("KTV deep link detected, clearing views")
-            state.is_deep_link_launch = True
-            self.page.views.clear()
-            # Deep link: clear the shell and run the player-only flow. Flet
-            # 1.1.4 delivers system Back through the player view's
-            # on_confirm_pop, so no blank underlay is needed.
+            logger.info("KTV deep link detected, preparing player")
+            # Deep link: player-only flow. The shell is cleared only once the
+            # player view is constructed (player_only in _handle_deep_link),
+            # so a locked/duplicate launch cannot strand an empty stack.
             self._handle_deep_link(route)
             return
 
@@ -894,11 +911,10 @@ class AppController:
                     notify_error("This link is invalid or has no playable URL.")
                     return
                 logger.info("Deep link fallback detected via query parameter")
-                state.is_deep_link_launch = True
-                self.page.views.clear()
                 # Keep every parameter (headers/subtitles/control/position),
                 # not just url/title: the stripped-scheme path used to drop
-                # exactly the fields the player needs.
+                # exactly the fields the player needs. player_only defers the
+                # shell clear until the player view exists.
                 self._handle_deep_link(candidate)
                 return
 

@@ -79,6 +79,7 @@ class AppState:
         self.has_accepted_terms = False
         self.is_first_launch = True
         self.theme_mode = ft.ThemeMode.SYSTEM
+        self.is_deep_link_launch = False
         self.channels_hash = 0
         self.update_available = False
         self.update_data = None
