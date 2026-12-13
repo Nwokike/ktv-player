@@ -304,6 +304,31 @@ class TestDeepLinkCloseExitsToCaller:
         assert fake_page.views == []  # no blank underlay is installed
 
     @pytest.mark.asyncio
+    async def test_absolute_file_path_opens_player_only(self, fake_page):
+        """Android 17 delivers /storage/... (not file://). It must clear the
+        shell, bypass the dashboard/onboarding, and close to the caller."""
+        controller = main_mod.AppController(fake_page)
+        fake_page.route = (
+            "/storage/emulated/0/Download/"
+            "Family.Guy.S24E12.540p.X265.AAC.%5B9jaRocks.Com%5D.mkv"
+        )
+        fake_page.views = [SimpleNamespace(route="/")]
+
+        with mock.patch.object(controller, "play_stream", new=mock.AsyncMock()) as play:
+            await controller.route_change()
+            fn, args, _kwargs = fake_page._run_task_calls[-1]
+            assert fn == controller.open_external_media
+            await fn(*args)
+
+        assert state.is_deep_link_launch is True
+        assert fake_page.views == []
+        play.assert_awaited_once()
+        played = play.await_args.args[0]
+        assert played.endswith(".mkv")
+        assert "%5B" not in played
+        assert played.endswith("[9jaRocks.Com].mkv")
+
+    @pytest.mark.asyncio
     async def test_stop_branch_routes_through_awaited_close_save(self, fake_page):
         """Navigating away from /play must schedule the close-save (position
         persisted BEFORE playback stops), not a bare stop that marks

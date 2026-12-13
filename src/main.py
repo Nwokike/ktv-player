@@ -31,6 +31,38 @@ logger = logging.getLogger(__name__)
 
 from core.url_validator import _is_valid_play_url, is_local_media_url
 
+# Android ACTION_VIEW file opens arrive in three shapes: content://,
+# file://, and (observed on Android 17) a bare /storage/... path. Only the
+# first two match urlparse().scheme; the bare path must be recognised too,
+# or the app simply renders the dashboard/onboarding and never plays.
+_LOCAL_MEDIA_ROOTS = ("/storage/", "/sdcard/", "/mnt/", "/media/", "/home/", "/tmp/")
+_MEDIA_EXTENSIONS = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".mov",
+    ".m4v",
+    ".ts",
+    ".m3u8",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".wav",
+    ".ogg",
+)
+
+
+def _is_external_local_route(route: str, parsed) -> bool:
+    """True for an Android ACTION_VIEW media target, whichever shape it has."""
+    if parsed.scheme in ("file", "content"):
+        return True
+    if not route.startswith("/") or route in ("/", "/play", "/blank"):
+        return False
+    path = urllib.parse.unquote(route).lower()
+    return path.startswith(_LOCAL_MEDIA_ROOTS) or path.endswith(_MEDIA_EXTENSIONS)
+
 
 class AppController:
     def __init__(self, page: ft.Page):
@@ -743,6 +775,38 @@ class AppController:
             except Exception:
                 pass
 
+    async def open_external_media(self, uri: str, title: str | None = None) -> None:
+        """Open an Android file/content/path intent as a player-only launch.
+
+        Android 17 hands Flet a bare ``/storage/...`` path, while other
+        providers use ``content://`` or ``file://``. Normalise all three,
+        clear the shell, and reuse the deep-link close semantics so Back
+        returns to the calling app instead of the dashboard/onboarding.
+        """
+        candidate = (uri or "").strip()
+        if candidate.startswith("file://"):
+            candidate = urllib.parse.unquote(urllib.parse.urlparse(candidate).path)
+        elif candidate.startswith("content://"):
+            from services.local_scanner import resolve_content_uri
+
+            resolved = resolve_content_uri(candidate)
+            if resolved:
+                candidate = urllib.parse.unquote(resolved)
+        else:
+            candidate = urllib.parse.unquote(candidate)
+
+        if not _is_valid_play_url(candidate):
+            logger.warning("External media open rejected: %s", candidate[:120])
+            from utils.notifications import notify_error
+
+            notify_error("This file cannot be played.")
+            return
+
+        logger.info("External media open: %s", candidate)
+        state.is_deep_link_launch = True
+        self.page.views.clear()
+        await self.play_stream(candidate, title, None, None, True)
+
     # --- Deep Link ---
 
     def _handle_deep_link(self, route: str):
@@ -808,19 +872,12 @@ class AppController:
             self._handle_deep_link(route)
             return
 
-        # 2. "Open With" local video files (Android Intent)
-        if parsed.scheme in ("file", "content"):
-            if _is_valid_play_url(route):
-                # Normalize SAF content:// URIs to the canonical
-                # /storage/emulated/0/... path so an "Open With" play and a
-                # Local-screen play of the same file share ONE history key
-                # (resume positions included).
-                from services.local_scanner import resolve_content_uri
-
-                resolved = resolve_content_uri(route)
-                if resolved != route and _is_valid_play_url(resolved):
-                    route = resolved
-                self.page.run_task(self.play_stream, route, None, None, None, True)
+        # 2. "Open With" local media (Android ACTION_VIEW)
+        if _is_external_local_route(route, parsed):
+            # Bare /storage/... paths are the shape Android 17 delivers; the
+            # helper normalises content:// and file:// too, clears the shell
+            # and enters the player-only close-to-caller flow.
+            self.page.run_task(self.open_external_media, route)
             return
 
         # 2b. Deep Link fallback: Flet strips custom scheme → route is /?url=<base64>
