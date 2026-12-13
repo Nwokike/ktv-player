@@ -296,7 +296,11 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                *([prev_btn, next_btn] if prev_btn is not None and next_btn is not None else []),
+                *(
+                    [prev_btn, next_btn]
+                    if prev_btn is not None and next_btn is not None
+                    else []
+                ),
                 speed_container,
                 quality_btn,
                 audio_btn,
@@ -333,7 +337,11 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                *([prev_btn, next_btn] if prev_btn is not None and next_btn is not None else []),
+                *(
+                    [prev_btn, next_btn]
+                    if prev_btn is not None and next_btn is not None
+                    else []
+                ),
                 speed_container,
                 quality_btn,
                 audio_btn,

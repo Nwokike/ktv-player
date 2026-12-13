@@ -123,9 +123,7 @@ async def pick_subtitles(player_inst):
                 color=AppColors.grey_dim(),
             ),
             trailing=_check_icon(active_sub == i),
-            on_click=lambda e, i=i: player_inst.page.run_task(
-                _select_source_track, i
-            ),
+            on_click=lambda e, i=i: player_inst.page.run_task(_select_source_track, i),
         )
         for i, track in enumerate(getattr(player_inst, "subtitles", []) or [])
     ]

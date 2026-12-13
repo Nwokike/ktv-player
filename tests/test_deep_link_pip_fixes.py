@@ -290,7 +290,9 @@ class TestDeepLinkCloseExitsToCaller:
         controller = main_mod.AppController(fake_page)
         import base64
 
-        encoded = base64.urlsafe_b64encode(b"http://example.com/a.m3u8").decode().rstrip("=")
+        encoded = (
+            base64.urlsafe_b64encode(b"http://example.com/a.m3u8").decode().rstrip("=")
+        )
         fake_page.route = f"ktv://play?url={encoded}"
         fake_page.views = [SimpleNamespace(route="/")]
 

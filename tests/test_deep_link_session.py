@@ -9,13 +9,19 @@ def _b64(value: str) -> str:
 
 
 def test_parse_playback_extras_round_trips_session_fields():
-    subtitles = [{"url": "http://127.0.0.1:9/sub.vtt", "title": "English", "default": True}]
+    subtitles = [
+        {"url": "http://127.0.0.1:9/sub.vtt", "title": "English", "default": True}
+    ]
     route = (
-        "ktv://play?url=" + _b64("http://127.0.0.1:9/media.m3u8")
-        + "&subtitles=" + _b64(json.dumps(subtitles))
+        "ktv://play?url="
+        + _b64("http://127.0.0.1:9/media.m3u8")
+        + "&subtitles="
+        + _b64(json.dumps(subtitles))
         + "&position=42.5"
-        + "&control=" + _b64("http://127.0.0.1:9/control/token/")
-        + "&session=" + _b64("ep-1")
+        + "&control="
+        + _b64("http://127.0.0.1:9/control/token/")
+        + "&session="
+        + _b64("ep-1")
     )
     extras = parse_playback_extras(route)
     assert extras["subtitles"] == subtitles
@@ -25,5 +31,12 @@ def test_parse_playback_extras_round_trips_session_fields():
 
 
 def test_parse_playback_extras_is_additive_for_legacy_links():
-    extras = parse_playback_extras("ktv://play?url=" + _b64("http://example.com/a.m3u8"))
-    assert extras == {"subtitles": [], "position": None, "control": None, "session": None}
+    extras = parse_playback_extras(
+        "ktv://play?url=" + _b64("http://example.com/a.m3u8")
+    )
+    assert extras == {
+        "subtitles": [],
+        "position": None,
+        "control": None,
+        "session": None,
+    }
