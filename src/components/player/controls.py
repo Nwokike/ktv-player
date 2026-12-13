@@ -30,30 +30,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         on_click=lambda e: player_inst.page.run_task(player_inst._on_back, e),
     )
 
-    # Next/previous are shown only for an external session that advertises
-    # them. The external app's loopback control API resolves the next episode; the
-    # buttons stay disabled until the capabilities answer arrives.
-    prev_btn = None
-    next_btn = None
-    if getattr(player_inst, "control_url", None):
-        prev_btn = ft.IconButton(
-            icon=ft.Icons.SKIP_PREVIOUS_ROUNDED,
-            icon_color=ft.Colors.WHITE,
-            icon_size=18.0,
-            tooltip="Previous episode",
-            disabled=True,
-            on_click=lambda e: player_inst.page.run_task(player_inst.play_previous),
-        )
-        next_btn = ft.IconButton(
-            icon=ft.Icons.SKIP_NEXT_ROUNDED,
-            icon_color=ft.Colors.WHITE,
-            icon_size=18.0,
-            tooltip="Next episode",
-            disabled=True,
-            on_click=lambda e: player_inst.page.run_task(player_inst.play_next),
-        )
-        player_inst._prev_button = prev_btn
-        player_inst._next_button = next_btn
     # Full title, no width machinery — the bar clips whatever doesn't fit.
     # (Every dynamic-resizing attempt since v2.0 failed across
     # rotation/fullscreen; the player now shows the name as-is.)
@@ -296,11 +272,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                *(
-                    [prev_btn, next_btn]
-                    if prev_btn is not None and next_btn is not None
-                    else []
-                ),
                 speed_container,
                 quality_btn,
                 audio_btn,
@@ -337,11 +308,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                *(
-                    [prev_btn, next_btn]
-                    if prev_btn is not None and next_btn is not None
-                    else []
-                ),
                 speed_container,
                 quality_btn,
                 audio_btn,

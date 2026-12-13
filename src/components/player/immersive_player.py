@@ -178,8 +178,6 @@ class ImmersivePlayer(ft.Stack):
         self.control_url = control_url
         self.control_session = control_session
         self.from_deep_link = from_deep_link
-        self.has_next = False
-        self.has_prev = False
         self._heartbeat_task: asyncio.Task | None = None
 
         # Quality / audio-track switching (HLS proxy manifest pinning)
@@ -640,24 +638,6 @@ class ImmersivePlayer(ft.Stack):
             logger.warning("control %s failed: %s", action, ex)
             return None
 
-    async def _refresh_control_caps(self) -> None:
-        data = await self._control_get("session")
-        if not data:
-            return
-        self.has_next = bool(data.get("has_next"))
-        self.has_prev = bool(data.get("has_prev"))
-        for name, enabled in (
-            ("_prev_button", self.has_prev),
-            ("_next_button", self.has_next),
-        ):
-            button = getattr(self, name, None)
-            if button is not None:
-                try:
-                    button.disabled = not enabled
-                    button.update()
-                except Exception:
-                    pass
-
     def _start_heartbeat(self) -> None:
         if not self.control_url or self._heartbeat_task is not None:
             return
@@ -682,9 +662,6 @@ class ImmersivePlayer(ft.Stack):
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
 
-    async def _send_control_position(self) -> None:
-        await self._control_position_call("position")
-
     async def _control_position_call(self, action: str) -> None:
         if not self.control_url:
             return
@@ -702,102 +679,6 @@ class ImmersivePlayer(ft.Stack):
                 await client.get(f"{self.control_url}{action}?{query}")
         except Exception:
             logger.debug("control %s callback failed", action, exc_info=True)
-
-    async def _save_outgoing_position(self) -> None:
-        """Persist the episode being replaced by next/previous.
-
-        Both authorities need it: KTV's own history (source_url is still the
-        old episode here) and the external controller's position endpoint.
-        """
-        try:
-            if self.source_url and self._last_duration > 0 and self._last_position > 3:
-                pos = self._last_position
-                if pos >= self._last_duration - 5:
-                    pos = 0.0
-                await db_manager.update_history_position(
-                    self.source_url, pos, self._last_duration
-                )
-        except Exception:
-            logger.debug("outgoing position save failed", exc_info=True)
-        await self._send_control_position()
-
-    async def play_next(self) -> None:
-        await self._play_adjacent_control("next")
-
-    async def play_previous(self) -> None:
-        await self._play_adjacent_control("prev")
-
-    async def _play_adjacent_control(self, action: str) -> None:
-        data = await self._control_get(action)
-        if not data or not data.get("url"):
-            from utils.notifications import notify
-
-            notify(
-                "The next episode is not available."
-                if action == "next"
-                else "The previous episode is not available."
-            )
-            return
-        # Save the outgoing episode before the switch resets the counters.
-        await self._save_outgoing_position()
-        if self._is_closing:
-            return
-        # Switch first; a preloaded ad may then ride on top of the new video.
-        # Waiting for an ad (or loading one) here made next/previous feel dead.
-        await self._switch_to_episode(data)
-        self._maybe_show_preloaded_ad()
-
-    async def _switch_to_episode(self, data: dict) -> None:
-        self.title = data.get("title") or self.title
-        title_text = getattr(self, "title_text", None)
-        if title_text is not None:
-            title_text.value = self.title
-            with contextlib.suppress(Exception):
-                title_text.update()
-        resource = data.get("url") or ""
-        if not resource:
-            return
-        self.resource = resource
-        self._original_resource = resource
-        self.source_url = resource
-        self.subtitles = [
-            track
-            for track in (data.get("subtitles") or [])
-            if isinstance(track, dict) and track.get("url")
-        ]
-        self._subtitle_selection = 0 if self.subtitles else "auto"
-        self._subtitle_applied = False
-        self.control_session = data.get("session") or self.control_session
-        self.http_headers = data.get("headers") or self.http_headers
-        try:
-            position = float(data.get("position") or 0)
-        except (TypeError, ValueError):
-            position = 0.0
-        self._pending_seek = position if position > 3 else None
-        self._last_position = 0.0
-        self._last_duration = 0.0
-        self._position_saved = False
-        self._is_final_error = False
-        try:
-            # Never let a wedged platform channel block an episode switch.
-            await asyncio.wait_for(self.video.stop(), timeout=2.0)
-        except Exception:
-            logger.debug("old episode stop failed", exc_info=True)
-        try:
-            self.video.playlist = []
-            self.video.update()
-            self.video.playlist = [
-                fv.VideoMedia(self.resource, http_headers=self.http_headers)
-            ]
-            self.video.update()
-            await self.video.play()
-            self._start_watchdog()
-        except Exception:
-            logger.exception("episode switch failed")
-            self._show_final_error()
-            return
-        self._apply_source_subtitle()
-        await self._refresh_control_caps()
 
     def _apply_source_subtitle(self) -> None:
         track = None
@@ -897,7 +778,6 @@ class ImmersivePlayer(ft.Stack):
             self._apply_source_subtitle()
             if self.control_url:
                 self._start_heartbeat()
-                await self._refresh_control_caps()
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
