@@ -309,7 +309,7 @@ class AdService:
             on_close=self._on_interstitial_close,
         )
 
-    async def show_interstitial(self) -> bool:
+    async def show_interstitial(self, load_timeout: float = 5.0) -> bool:
         if not _HAS_FLET_ADS or state.is_premium or not self.page.platform.is_mobile():
             return False
         if not self._cooldown_ready():
@@ -319,17 +319,24 @@ class AdService:
             )
             return False
 
-        # If we have a preloaded ad, wait for it to actually finish loading
+        # If we have a preloaded ad, wait for it to actually finish loading.
+        # Only this acquisition phase is capped by load_timeout; an ad that
+        # is already displayed gets its normal close wait.
         if self.interstitial:
             if self._ad_loaded_event and not self._ad_loaded_event.is_set():
                 logger.info("Waiting for interstitial ad to finish loading...")
                 try:
-                    await asyncio.wait_for(self._ad_loaded_event.wait(), timeout=10.0)
+                    await asyncio.wait_for(
+                        self._ad_loaded_event.wait(), timeout=load_timeout
+                    )
                 except TimeoutError:
                     logger.warning(
-                        "Preloaded ad not ready within 10s, falling back to on-demand",
+                        "Preloaded ad not ready within %.0fs; skipping this pre-roll",
+                        load_timeout,
                     )
+                    _release_service(self.page.services, self.interstitial)
                     self.interstitial = None
+                    return False
 
             # Ad finished loading successfully — show it
             if self.interstitial:
@@ -342,7 +349,7 @@ class AdService:
                     await self.interstitial.show()
                     try:
                         await asyncio.wait_for(
-                            self._ad_closed_event.wait(), timeout=30.0
+                            self._ad_closed_event.wait(), timeout=60.0
                         )
                     except TimeoutError:
                         logger.warning(
@@ -360,13 +367,22 @@ class AdService:
         # If no ad is preloaded (or it failed), load and show a fresh ad on-demand
         logger.info("No preloaded ad ready. Loading fresh ad on-demand...")
         ad_closed = asyncio.Event()
+        ad_shown_event = asyncio.Event()
         ad_shown = False
+        cancelled = False
 
         async def show_on_load(e):
             nonlocal ad_shown
+            if cancelled:
+                # The load finished after the 5s acquisition cap. Never pop a
+                # late ad over already-started video.
+                _release_service(self.page.services, fresh_ad)
+                ad_closed.set()
+                return
             try:
                 logger.info("On-demand interstitial ad loaded. Showing now...")
                 ad_shown = True
+                ad_shown_event.set()
                 await fresh_ad.show()
             except Exception:
                 logger.exception("Failed to show on-demand ad")
@@ -376,6 +392,7 @@ class AdService:
             err = e.data if hasattr(e, "data") else str(e)
             logger.error("On-demand ad error: %s", err)
             ad_closed.set()
+            ad_shown_event.set()
 
         def handle_close(e):
             logger.info("On-demand ad closed by user")
@@ -384,6 +401,7 @@ class AdService:
             )
             self._shown_interstitial = None
             ad_closed.set()
+            ad_shown_event.set()
             # Start preloading a new background ad for the next playback session
             self.page.run_task(self.preload_interstitial)
 
@@ -398,13 +416,37 @@ class AdService:
             if fresh_ad not in self.page.services:
                 self.page.services.append(fresh_ad)
             self._shown_interstitial = fresh_ad
-            # Wait up to 10 seconds for the ad to load and show. If it fails or takes
-            # too long, timeout and let the video play so the user isn't stuck.
+            # Cap only the wait for the ad to load and start showing. If it
+            # does show, playback waits for the user to close it normally.
+            shown_task = asyncio.create_task(ad_shown_event.wait())
+            closed_task = asyncio.create_task(ad_closed.wait())
             try:
-                await asyncio.wait_for(ad_closed.wait(), timeout=10.0)
+                await asyncio.wait(
+                    {shown_task, closed_task},
+                    timeout=load_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in (shown_task, closed_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(shown_task, closed_task, return_exceptions=True)
+            if not ad_shown:
+                cancelled = True
+                logger.warning(
+                    "Timed out waiting %.0fs for on-demand interstitial ad",
+                    load_timeout,
+                )
+                _release_service(self.page.services, fresh_ad)
+                self._shown_interstitial = None
+                return False
+            try:
+                await asyncio.wait_for(ad_closed.wait(), timeout=60.0)
             except TimeoutError:
-                logger.warning("Timed out waiting for on-demand interstitial ad")
-            return ad_shown
+                logger.warning(
+                    "Timed out waiting for on-demand interstitial ad to close"
+                )
+            return True
         except Exception:
             logger.exception("Failed to create on-demand interstitial ad")
             return False

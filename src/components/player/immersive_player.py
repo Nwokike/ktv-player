@@ -729,15 +729,12 @@ class ImmersivePlayer(ft.Stack):
         # never be a dead end, not even during the pre-roll ad.
         self._show_progress("Loading stream...")
 
-        # Show interstitial ad before playback, unless player was already closed
+        # Show interstitial ad before playback. AdService caps only the
+        # load/acquisition wait (5s); an ad that actually opens is closed by
+        # the user before playback starts.
         if self.ad_service and not self._is_closing:
             try:
-                await asyncio.wait_for(
-                    self.ad_service.show_interstitial(),
-                    timeout=20.0,
-                )
-            except TimeoutError:
-                logger.warning("Ad timed out during playback start")
+                await self.ad_service.show_interstitial()
             except Exception as ex:
                 logger.warning("Ad skipped due to error: %s", ex)
 
