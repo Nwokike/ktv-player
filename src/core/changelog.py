@@ -3,6 +3,21 @@ date — works fully offline. One line per release; keep the entry for the
 current APP_VERSION in sync when bumping (guarded by tests)."""
 
 CHANGELOG: dict[str, str] = {
+    "2.3.0": (
+        "- KTV Player appears in Android's Open with / Play with chooser for "
+        "local video and audio files\n"
+        "- Deep links from compatible external apps can carry subtitle tracks, a resume position "
+        "and next/previous episode controls; the player applies them and "
+        "switches episodes without leaving KTV\n"
+        "- Picture-in-Picture is back on phones: the manifest flag is "
+        "verified in both APK and AAB builds\n"
+        "- Interstitials now respect a 60-second global cooldown, fire on "
+        "episode starts and explicit next/previous, and never on endings or "
+        "auto-advance\n"
+        "- System Back now saves and closes cleanly from deep links and the "
+        "player, without the blank-screen/crash path\n"
+        "- Flet 1.1.4 across the stack"
+    ),
     "2.2.0": (
         "- Premium unlocks the channel pack (10,000+ channels across "
         "177 countries, the top channels in every field), keeps the "

@@ -105,6 +105,31 @@ async def pick_subtitles(player_inst):
             else None
         )
 
+    async def _select_source_track(index: int):
+        player_inst.apply_subtitle(index)
+        _close_dialog()
+
+    source_tiles = [
+        ft.ListTile(
+            leading=ft.Icon(ft.Icons.SUBTITLES_ROUNDED, size=20),
+            title=ft.Text(
+                track.get("title") or track.get("label") or f"Track {i + 1}",
+                size=14,
+                weight=ft.FontWeight.W_500,
+            ),
+            subtitle=ft.Text(
+                track.get("language") or "Stream track",
+                size=11,
+                color=AppColors.grey_dim(),
+            ),
+            trailing=_check_icon(active_sub == i),
+            on_click=lambda e, i=i: player_inst.page.run_task(
+                _select_source_track, i
+            ),
+        )
+        for i, track in enumerate(getattr(player_inst, "subtitles", []) or [])
+    ]
+
     dialog = ft.AlertDialog(
         title=ft.Text("Subtitles", size=15, weight=ft.FontWeight.W_700),
         content_padding=ft.Padding(0, 8, 0, 0),
@@ -127,6 +152,7 @@ async def pick_subtitles(player_inst):
                     trailing=_check_icon(active_sub == "off"),
                     on_click=_select_off,
                 ),
+                *source_tiles,
                 ft.ListTile(
                     leading=ft.Icon(ft.Icons.FOLDER_OPEN_ROUNDED, size=20),
                     title=ft.Text(
@@ -525,6 +551,9 @@ async def reconnect_stream(player_inst):
             player_inst.video.update()
             await player_inst.video.play()
             player_inst._start_watchdog()
+            apply_subtitle = getattr(player_inst, "_apply_source_subtitle", None)
+            if callable(apply_subtitle):
+                apply_subtitle()
     except Exception as ex:
         logger.debug("Failed to reconnect stream: %s", ex)
         player_inst._show_final_error()

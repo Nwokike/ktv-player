@@ -3,6 +3,7 @@ import contextlib
 import logging
 import os
 import time
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -153,6 +154,11 @@ class ImmersivePlayer(ft.Stack):
         source_referer: str | None = None,
         source_headers: dict | None = None,
         source_proxied: bool = False,
+        subtitles: list[dict] | None = None,
+        resume_position: float | None = None,
+        control_url: str | None = None,
+        control_session: str | None = None,
+        from_deep_link: bool = False,
     ):
         super().__init__()
         self.resource = resource
@@ -164,6 +170,17 @@ class ImmersivePlayer(ft.Stack):
         # Deep-link plays (ktv://) hide the in-player favorite star
         self.show_favorite_button = show_favorite
         self.expand = True
+        # External apps hand the separate subtitle tracks and a loopback control
+        # API with the stream (AniKato has sidecars; the rest embed theirs).
+        self.subtitles = [t for t in (subtitles or []) if isinstance(t, dict)]
+        self._subtitle_selection: int | str = 0 if self.subtitles else "auto"
+        self._subtitle_applied = False
+        self.control_url = control_url
+        self.control_session = control_session
+        self.from_deep_link = from_deep_link
+        self.has_next = False
+        self.has_prev = False
+        self._heartbeat_task: asyncio.Task | None = None
 
         # Quality / audio-track switching (HLS proxy manifest pinning)
         self.hls_proxy = hls_proxy
@@ -204,6 +221,16 @@ class ImmersivePlayer(ft.Stack):
                         self._last_duration = saved_dur
             except (TypeError, ValueError):
                 self._initial_resume_position = None
+
+        # The deep link's resume position wins over local history: the calling app
+        # is the authority for its own sessions.
+        if resume_position is not None:
+            try:
+                explicit = float(resume_position)
+            except (TypeError, ValueError):
+                explicit = 0.0
+            if explicit > 3:
+                self._initial_resume_position = explicit
 
         # Android PiP availability (detected without page context — jnius
         # only resolves on Android)
@@ -368,16 +395,38 @@ class ImmersivePlayer(ft.Stack):
 
     # --- Controls ---
 
+    def _refresh_pip_availability(self) -> None:
+        """Recompute PiP support after the Activity bridge is available.
+
+        __init__ runs before Flet's Android activity reference is ready, so a
+        phone that supports PiP could hide the button for the whole session.
+        Rebuilding the bar only when the answer changed keeps it stable.
+        """
+        try:
+            from services.pip_service import is_pip_supported
+
+            available = is_pip_supported()
+            if available != self.pip_available and self.video is not None:
+                self.pip_available = available
+                self.video.controls = self._build_controls()
+                self.video.update()
+        except Exception:
+            logger.debug("PiP availability refresh failed", exc_info=True)
+
     def did_mount(self):
         super().did_mount()
         # The toast chip was created by build_player_controls() in __init__
         register_fullscreen_toast(self.toast_chip, self.toast_text)
+        self._refresh_pip_availability()
 
     def will_unmount(self):
         super().will_unmount()
         unregister_fullscreen_toast()
         self._cancel_watchdog()
         self._disable_auto_pip()
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            self._heartbeat_task = None
         # Save position if not already saved
         if self.source_url and self._last_duration > 0 and self._last_position > 3:
             pos_sec = self._last_position
@@ -570,6 +619,220 @@ class ImmersivePlayer(ft.Stack):
 
     # --- Playback ---
 
+    # --- Episode control API (external deep links) ---
+
+    async def _control_get(self, action: str) -> dict | None:
+        if not self.control_url:
+            return None
+        import httpx
+
+        url = f"{self.control_url}{action}"
+        if self.control_session:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}session={urllib.parse.quote(self.control_session)}"
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                data = response.json()
+                return data if isinstance(data, dict) else None
+        except Exception as ex:
+            logger.warning("control %s failed: %s", action, ex)
+            return None
+
+    async def _refresh_control_caps(self) -> None:
+        data = await self._control_get("session")
+        if not data:
+            return
+        self.has_next = bool(data.get("has_next"))
+        self.has_prev = bool(data.get("has_prev"))
+        for name, enabled in (
+            ("_prev_button", self.has_prev),
+            ("_next_button", self.has_next),
+        ):
+            button = getattr(self, name, None)
+            if button is not None:
+                try:
+                    button.disabled = not enabled
+                    button.update()
+                except Exception:
+                    pass
+
+    def _start_heartbeat(self) -> None:
+        if not self.control_url or self._heartbeat_task is not None:
+            return
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._is_closing and self.control_url:
+            await asyncio.sleep(20.0)
+            if self._is_closing:
+                return
+            await self._control_get("heartbeat")
+
+    async def _notify_ended(self) -> None:
+        if not self.control_url:
+            return
+        await self._send_control_position()
+        self.control_url = None
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            self._heartbeat_task = None
+
+    async def _send_control_position(self) -> None:
+        if not self.control_url:
+            return
+        query = urllib.parse.urlencode(
+            {
+                "session": self.control_session or "",
+                "position": f"{self._last_position:.3f}",
+                "duration": f"{self._last_duration:.3f}",
+            }
+        )
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                await client.get(f"{self.control_url}position?{query}")
+        except Exception:
+            logger.debug("control position callback failed", exc_info=True)
+
+    async def _save_outgoing_position(self) -> None:
+        """Persist the episode being replaced by next/previous.
+
+        Both authorities need it: KTV's own history (source_url is still the
+        old episode here) and the external controller's position endpoint.
+        """
+        try:
+            if self.source_url and self._last_duration > 0 and self._last_position > 3:
+                pos = self._last_position
+                if pos >= self._last_duration - 5:
+                    pos = 0.0
+                await db_manager.update_history_position(
+                    self.source_url, pos, self._last_duration
+                )
+        except Exception:
+            logger.debug("outgoing position save failed", exc_info=True)
+        await self._send_control_position()
+
+    async def play_next(self) -> None:
+        await self._play_adjacent_control("next")
+
+    async def play_previous(self) -> None:
+        await self._play_adjacent_control("prev")
+
+    async def _play_adjacent_control(self, action: str) -> None:
+        data = await self._control_get(action)
+        if not data or not data.get("url"):
+            from utils.notifications import notify
+
+            notify(
+                "The next episode is not available."
+                if action == "next"
+                else "The previous episode is not available."
+            )
+            return
+        # Save the outgoing episode before the ad/switch resets the counters.
+        await self._save_outgoing_position()
+        # Ads belong to explicit episode starts, never to the episode that
+        # just ended. The ad service's global cooldown suppresses rapid taps.
+        if self.ad_service is not None and not self._is_closing:
+            try:
+                await asyncio.wait_for(
+                    self.ad_service.show_interstitial(), timeout=20.0
+                )
+            except Exception:
+                logger.debug("next/previous interstitial skipped", exc_info=True)
+        if self._is_closing:
+            return
+        await self._switch_to_episode(data)
+
+    async def _switch_to_episode(self, data: dict) -> None:
+        self.title = data.get("title") or self.title
+        title_text = getattr(self, "title_text", None)
+        if title_text is not None:
+            title_text.value = self.title
+            with contextlib.suppress(Exception):
+                title_text.update()
+        resource = data.get("url") or ""
+        if not resource:
+            return
+        self.resource = resource
+        self._original_resource = resource
+        self.source_url = resource
+        self.subtitles = [
+            track
+            for track in (data.get("subtitles") or [])
+            if isinstance(track, dict) and track.get("url")
+        ]
+        self._subtitle_selection = 0 if self.subtitles else "auto"
+        self._subtitle_applied = False
+        self.control_session = data.get("session") or self.control_session
+        self.http_headers = data.get("headers") or self.http_headers
+        try:
+            position = float(data.get("position") or 0)
+        except (TypeError, ValueError):
+            position = 0.0
+        self._pending_seek = position if position > 3 else None
+        self._last_position = 0.0
+        self._last_duration = 0.0
+        self._position_saved = False
+        self._is_final_error = False
+        try:
+            await self.video.stop()
+        except Exception:
+            logger.debug("old episode stop failed", exc_info=True)
+        try:
+            self.video.playlist = []
+            self.video.update()
+            self.video.playlist = [
+                fv.VideoMedia(self.resource, http_headers=self.http_headers)
+            ]
+            self.video.update()
+            await self.video.play()
+            self._start_watchdog()
+        except Exception:
+            logger.exception("episode switch failed")
+            self._show_final_error()
+            return
+        self._apply_source_subtitle()
+        await self._refresh_control_caps()
+
+    def _apply_source_subtitle(self) -> None:
+        track = None
+        if self.subtitles:
+            selection = self._subtitle_selection
+            if isinstance(selection, int) and 0 <= selection < len(self.subtitles):
+                track = self.subtitles[selection]
+            elif selection == "auto":
+                track = next(
+                    (t for t in self.subtitles if t.get("default")),
+                    self.subtitles[0],
+                )
+        if not track or not track.get("url"):
+            return
+        try:
+            self.video.subtitle_track = fv.VideoSubtitleTrack(
+                src=track["url"],
+                title=track.get("title") or track.get("label"),
+                language=track.get("language") or None,
+            )
+            self.video.update()
+            self._subtitle_applied = True
+        except Exception:
+            logger.debug("source subtitle apply failed", exc_info=True)
+
+    def apply_subtitle(self, selection) -> None:
+        self._subtitle_selection = selection
+        if selection is None:
+            try:
+                self.video.subtitle_track = fv.VideoSubtitleTrack.none()
+                self.video.update()
+            except Exception:
+                pass
+            return
+        self._apply_source_subtitle()
+
     async def start_playback(self):
         logger.info(
             "Initializing playback: title='%s', resource='%s', headers=%s",
@@ -638,6 +901,11 @@ class ImmersivePlayer(ft.Stack):
                 # playing — mounting the player view is not enough
                 # (error/retry overlays used to trigger PiP too).
                 self._arm_auto_pip()
+            self._refresh_pip_availability()
+            self._apply_source_subtitle()
+            if self.control_url:
+                self._start_heartbeat()
+                await self._refresh_control_caps()
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
@@ -925,6 +1193,7 @@ class ImmersivePlayer(ft.Stack):
             self.video.update()
             await self.video.play()
             self._start_watchdog()
+            self._apply_source_subtitle()
         except Exception as ex:
             logger.error("Stream switch failed: %s", ex)
             self._show_final_error("Switch failed. Stream may be offline.")
@@ -1117,6 +1386,7 @@ class ImmersivePlayer(ft.Stack):
             return
         self._start_watchdog()
         self._arm_auto_pip()
+        self._apply_source_subtitle()
 
     async def _save_current_position(self) -> None:
         """Capture and save playback position on player close for VOD streams."""
@@ -1181,6 +1451,8 @@ class ImmersivePlayer(ft.Stack):
         self._cancel_watchdog()
         self._disarm_auto_pip()
         await self._save_current_position()
+        if self.control_url:
+            await self._notify_ended()
         try:
             if self.video:
                 # 1. Async stop first — proper player cleanup

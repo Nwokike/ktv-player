@@ -213,7 +213,6 @@ class AppController:
         self._controller_methods = methods
         self.page.render(lambda: ControllerMethodsCtx(methods, lambda: AppShell()))
         logger.info("AppShell frontend mounted successfully")
-        self._ensure_back_underlay()
         self.page.run_task(self._post_render_startup)
 
         # Connectivity service — replaces DNS-probe polling with native listener
@@ -367,6 +366,32 @@ class AppController:
 
         self._handle_shell_back()
 
+    async def _confirm_shell_pop(self, e) -> None:
+        """Flet 1.1.4 system Back: block the framework pop, then decide.
+
+        The old `/blank` underlay + `page.on_view_pop` hack is what made a
+        deep-linked close look like a crash. The shell owns the decision:
+        dialog -> player -> non-Home tab -> OS exit at the tabs root.
+        """
+        should_pop = False
+        try:
+            if self._modal_stack or self._player_in_top_view() or self._deep_link_open:
+                self._handle_back()
+            else:
+                methods = getattr(self, "_controller_methods", None)
+                on_non_home_tab = (
+                    getattr(methods, "on_non_home_tab", None) if methods else None
+                )
+                if callable(on_non_home_tab) and on_non_home_tab():
+                    self._handle_shell_back()
+                else:
+                    should_pop = True
+        except Exception:
+            logger.debug("system-back handling failed", exc_info=True)
+        finally:
+            with contextlib.suppress(Exception):
+                await e.control.confirm_pop(should_pop)
+
     @staticmethod
     def _view_children(view) -> list:
         """The view's children as a list.
@@ -508,6 +533,7 @@ class AppController:
         referer: str | None = None,
         headers: dict | None = None,
         from_deep_link: bool = False,
+        extras: dict | None = None,
     ):
         if not self._play_lock:
             self._play_lock = asyncio.Lock()
@@ -521,7 +547,9 @@ class AppController:
             # path, so a click can never produce zero output again.
             logger.info("play_stream: %s", url)
             try:
-                await self._do_play_stream(url, title, referer, headers, from_deep_link)
+                await self._do_play_stream(
+                    url, title, referer, headers, from_deep_link, extras
+                )
             except Exception:
                 logger.exception("play_stream failed for %s", url)
                 raise
@@ -533,6 +561,7 @@ class AppController:
         referer: str | None = None,
         headers: dict | None = None,
         from_deep_link: bool = False,
+        extras: dict | None = None,
     ):
         if not _is_valid_play_url(url):
             logger.warning("play_stream called with invalid URL: %s", url)
@@ -619,6 +648,11 @@ class AppController:
             source_referer=referer_header,
             source_headers=headers or None,
             source_proxied=resource_url != url,
+            subtitles=(extras or {}).get("subtitles") or [],
+            resume_position=(extras or {}).get("position"),
+            control_url=(extras or {}).get("control"),
+            control_session=(extras or {}).get("session"),
+            from_deep_link=from_deep_link,
         )
 
         player_view = ft.View(
@@ -627,7 +661,23 @@ class AppController:
                 FocusScope(child=player, on_back=_player_on_back),
             ],
             padding=0,
+            can_pop=False,
+            on_confirm_pop=lambda e: _confirm_player_pop(e, player),
         )
+
+        async def _confirm_player_pop(e, player_inst):
+            # Block the framework pop and run the same awaited close-save
+            # funnel as the player's own Back button. Resolve the gesture even
+            # if the close funnel throws, or Flet waits on it for minutes.
+            try:
+                await e.control.confirm_pop(False)
+            except Exception:
+                logger.debug("player confirm_pop failed", exc_info=True)
+                return
+            try:
+                self._begin_player_close(player_inst)
+            except Exception:
+                logger.debug("player close funnel failed", exc_info=True)
 
         # Deep-linked players are the only view (the shell was cleared at
         # the deep-link launch) — closing them exits to the caller app.
@@ -696,12 +746,15 @@ class AppController:
     # --- Deep Link ---
 
     def _handle_deep_link(self, route: str):
-        from core.deeplink import parse_deep_link
+        from core.deeplink import parse_deep_link, parse_playback_extras
 
         url, title, referer, headers = parse_deep_link(route)
+        extras = parse_playback_extras(route)
         if url:
             logger.info("Deep link URL valid, launching play_stream")
-            self.page.run_task(self.play_stream, url, title, referer, headers, True)
+            self.page.run_task(
+                self.play_stream, url, title, referer, headers, True, extras
+            )
 
     # --- Routing ---
 
@@ -736,19 +789,22 @@ class AppController:
 
         # 1. Deep Link from external apps or web browsers (ktv://)
         if parsed.scheme == "ktv":
+            from core.deeplink import parse_deep_link
+
+            url, _title, _referer, _headers = parse_deep_link(route)
+            if not url:
+                # Never clear the shell for a link that cannot play: the old
+                # path left the user on a blank screen with no way back.
+                from utils.notifications import notify_error
+
+                notify_error("This link is invalid or has no playable URL.")
+                return
             logger.info("KTV deep link detected, clearing views")
             state.is_deep_link_launch = True
             self.page.views.clear()
-            # Blank underlay beneath the player: flet's Dart system-back
-            # handler returns early when the top view is the ONLY view
-            # (page.dart _handleSystemPopRoute: views.length <= 1 → the
-            # framework pops → SystemNavigator.pop() — the activity exits
-            # without any Python event, so no close path can save the
-            # resume position). A view beneath the player keeps system
-            # back on the view_pop path: awaited save, then exit-to-caller.
-            self.page.views.append(
-                ft.View(route="/blank", bgcolor=ft.Colors.BLACK, padding=0)
-            )
+            # Deep link: clear the shell and run the player-only flow. Flet
+            # 1.1.4 delivers system Back through the player view's
+            # on_confirm_pop, so no blank underlay is needed.
             self._handle_deep_link(route)
             return
 
@@ -759,25 +815,34 @@ class AppController:
                 # /storage/emulated/0/... path so an "Open With" play and a
                 # Local-screen play of the same file share ONE history key
                 # (resume positions included).
-                from services.local_scanner import resolve_saf_path
+                from services.local_scanner import resolve_content_uri
 
-                resolved = resolve_saf_path(route)
+                resolved = resolve_content_uri(route)
                 if resolved != route and _is_valid_play_url(resolved):
                     route = resolved
-                self.page.run_task(self.play_stream, route)
+                self.page.run_task(self.play_stream, route, None, None, None, True)
             return
 
         # 2b. Deep Link fallback: Flet strips custom scheme → route is /?url=<base64>
         if parsed.path in ("/", "") and parsed.query:
             query_params = urllib.parse.parse_qs(parsed.query)
             if "url" in query_params:
+                from core.deeplink import parse_deep_link
+
+                candidate = f"ktv://play?{parsed.query}"
+                url, _title, _referer, _headers = parse_deep_link(candidate)
+                if not url:
+                    from utils.notifications import notify_error
+
+                    notify_error("This link is invalid or has no playable URL.")
+                    return
                 logger.info("Deep link fallback detected via query parameter")
                 state.is_deep_link_launch = True
                 self.page.views.clear()
-                reconstructed = f"ktv://play?url={query_params['url'][0]}"
-                if "title" in query_params:
-                    reconstructed += f"&title={query_params['title'][0]}"
-                self._handle_deep_link(reconstructed)
+                # Keep every parameter (headers/subtitles/control/position),
+                # not just url/title: the stripped-scheme path used to drop
+                # exactly the fields the player needs.
+                self._handle_deep_link(candidate)
                 return
 
         # 3. AppShell handles all dashboard routing via the component tree.
@@ -848,6 +913,14 @@ class AppController:
     async def _close_player_with_save(self, player):
         """Persist position (awaited), then stop playback and pop/exit."""
         await self._persist_player_position(player)
+
+        # Tell the calling app the session is over: it saves its own position and
+        # stops the foreground service/proxy. Fire before teardown so the
+        # loopback request can still use the player's last position.
+        notify_ended = getattr(player, "_notify_ended", None)
+        if callable(notify_ended):
+            with contextlib.suppress(Exception):
+                await notify_ended()
 
         # Release any native resources the player owns while the control
         # tree is still attached: a popped view detaches its controls, and a
@@ -940,7 +1013,12 @@ async def main(page: ft.Page):
     await controller.init()
 
     page.on_route_change = controller.route_change
-    page.on_view_pop = controller.view_pop
+    # Flet 1.1.4 system Back: the root view blocks the framework pop and the
+    # controller decides (dialog -> player -> tab -> OS exit).
+    if page.views:
+        page.views[0].can_pop = False
+        page.views[0].on_confirm_pop = controller._confirm_shell_pop
+        page.update()
 
     # Graceful shutdown: cancel background workers and close resources
     # when the page closes (app exit).

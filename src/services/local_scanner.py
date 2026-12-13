@@ -249,6 +249,41 @@ def resolve_saf_path(path_str: str) -> str:
     return path_str
 
 
+def resolve_content_uri(uri: str) -> str:
+    """Resolve a content:// URI to a real path when the provider exposes one.
+
+    "Open with" sends MediaStore/SAF content URIs. Flet/media_kit needs a path,
+    so query the provider's DATA column first; the primary: SAF mapping is the
+    fallback. A provider that exposes neither is left as-is and the player
+    reports the honest failure instead of guessing.
+    """
+    if not uri or not uri.startswith("content://"):
+        return uri
+    saf = resolve_saf_path(uri)
+    if saf != uri:
+        return saf
+    try:
+        from jnius import autoclass  # type: ignore[import-not-found]
+
+        activity = _android_activity(autoclass)
+        if not activity:
+            return uri
+        resolver = activity.getContentResolver()
+        parsed = autoclass("android.net.Uri").parse(uri)
+        cursor = resolver.query(parsed, ["_data"], None, None, None)
+        if cursor is not None:
+            try:
+                if cursor.moveToFirst():
+                    path = cursor.getString(0)
+                    if path and os.path.exists(path):
+                        return path
+            finally:
+                cursor.close()
+    except Exception as ex:
+        logger.debug("content URI path resolution failed: %s", ex)
+    return uri
+
+
 def scan_android_mediastore() -> list[LocalVideo]:
     """Scan Android MediaStore database via PyJNIus if running on Android."""
     videos: list[LocalVideo] = []

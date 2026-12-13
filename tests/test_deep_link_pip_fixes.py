@@ -284,22 +284,22 @@ class TestDeepLinkCloseExitsToCaller:
         assert len(fake_page._run_task_calls) == 0
 
     @pytest.mark.asyncio
-    async def test_ktv_deep_link_appends_blank_underlay(self, fake_page):
-        """The deep-linked player must never be the only view: flet's Dart
-        system-back handler returns early when views.length <= 1 and exits
-        the activity with no Python event at all — the resume position was
-        lost. The blank underlay keeps system back on the view_pop path."""
+    async def test_ktv_deep_link_uses_view_confirm_pop(self, fake_page):
+        """Flet 1.1.4 delivers system Back through the player view's
+        on_confirm_pop; the old blank underlay is gone."""
         controller = main_mod.AppController(fake_page)
-        fake_page.route = "ktv://play?url=abc123"
+        import base64
+
+        encoded = base64.urlsafe_b64encode(b"http://example.com/a.m3u8").decode().rstrip("=")
+        fake_page.route = f"ktv://play?url={encoded}"
         fake_page.views = [SimpleNamespace(route="/")]
 
         with mock.patch.object(controller, "_handle_deep_link") as dl:
             await controller.route_change()
 
         assert state.is_deep_link_launch is True
-        dl.assert_called_once_with("ktv://play?url=abc123")
-        assert len(fake_page.views) == 1
-        assert fake_page.views[0].route == "/blank"
+        dl.assert_called_once_with(fake_page.route)
+        assert fake_page.views == []  # no blank underlay is installed
 
     @pytest.mark.asyncio
     async def test_stop_branch_routes_through_awaited_close_save(self, fake_page):

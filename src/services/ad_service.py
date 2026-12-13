@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 
 import flet as ft
@@ -21,6 +22,22 @@ class AdService:
     BANNER_ID = "ca-app-pub-5679949845754640/5591770463"
     INTERSTITIAL_ID = "ca-app-pub-5679949845754640/8701238822"
     NATIVE_ID = "ca-app-pub-5679949845754640/3451279517"
+    # One global cooldown, armed only by a successful show. KTV's owner
+    # policy is 60 s; rapid channel zaps and next/previous taps never
+    # stack ads, and an episode that merely ended never triggers one.
+    INTERSTITIAL_MIN_INTERVAL_SEC = 60.0
+    _last_interstitial_at: float = 0.0
+
+    @classmethod
+    def _mark_shown(cls) -> None:
+        cls._last_interstitial_at = time.monotonic()
+
+    @classmethod
+    def _cooldown_ready(cls) -> bool:
+        return (
+            time.monotonic() - cls._last_interstitial_at
+            >= cls.INTERSTITIAL_MIN_INTERVAL_SEC
+        )
 
     def __init__(self, page: ft.Page):
         self.page = page
@@ -221,6 +238,7 @@ class AdService:
                     self._on_preload_error(e, on_close),
                     self._ad_loaded_event.set(),
                 ),
+                on_open=lambda e: self._mark_shown(),
                 on_close=self._handle_close,
             )
             # Keep-alive: Flet's session drops unreferenced services after
@@ -288,6 +306,12 @@ class AdService:
 
     async def show_interstitial(self) -> bool:
         if not _HAS_FLET_ADS or state.is_premium or not self.page.platform.is_mobile():
+            return False
+        if not self._cooldown_ready():
+            logger.info(
+                "Interstitial skipped: %.0fs cooldown active",
+                time.monotonic() - self._last_interstitial_at,
+            )
             return False
 
         # If we have a preloaded ad, wait for it to actually finish loading
@@ -363,6 +387,7 @@ class AdService:
                 unit_id=self.get_interstitial_unit_id(),
                 on_load=show_on_load,
                 on_error=handle_error,
+                on_open=lambda e: self._mark_shown(),
                 on_close=handle_close,
             )
             if fresh_ad not in self.page.services:

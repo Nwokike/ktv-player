@@ -51,8 +51,12 @@ def _write_cache(text: str, path: str | None = None) -> None:
     parses to ZERO channels (Home then sits on the loading state forever).
     """
     target = path or _CACHE_FILE
-    os.makedirs(_CACHE_DIR, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=_CACHE_DIR, suffix=".tmp")
+    # The scratch file must live on the target's volume: os.replace cannot
+    # cross filesystems (a caller-supplied path outside the cache dir used
+    # to raise EXDEV).
+    target_dir = os.path.dirname(target) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)

@@ -77,3 +77,65 @@ def parse_deep_link(
     except Exception:
         logger.exception("Failed to decode deep link")
         return None, None, None, None
+
+
+def _b64_text(value: str) -> str:
+    padding_needed = (4 - len(value) % 4) % 4
+    padded = value + ("=" * padding_needed)
+    return base64.urlsafe_b64decode(padded).decode("utf-8")
+
+
+def parse_playback_extras(route: str) -> dict:
+    """Parse the optional external-session fields.
+
+    The base deep-link parser keeps its 4-tuple contract; these fields are
+    additive so older links (url/title/referer/headers only) still work.
+    """
+    extras: dict = {
+        "subtitles": [],
+        "position": None,
+        "control": None,
+        "session": None,
+    }
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route).query)
+    except Exception:
+        return extras
+
+    raw_subtitles = query.get("subtitles", [None])[0]
+    if raw_subtitles:
+        try:
+            import json
+
+            decoded = json.loads(_b64_text(raw_subtitles))
+            if isinstance(decoded, list):
+                extras["subtitles"] = [
+                    track
+                    for track in decoded
+                    if isinstance(track, dict) and track.get("url")
+                ]
+        except Exception:
+            logger.debug("deep link subtitles decode failed", exc_info=True)
+
+    raw_position = query.get("position", [None])[0]
+    if raw_position:
+        try:
+            extras["position"] = float(raw_position)
+        except (TypeError, ValueError):
+            pass
+
+    raw_control = query.get("control", [None])[0]
+    if raw_control:
+        try:
+            extras["control"] = _b64_text(raw_control)
+        except Exception:
+            extras["control"] = raw_control
+
+    raw_session = query.get("session", [None])[0]
+    if raw_session:
+        try:
+            extras["session"] = _b64_text(raw_session)
+        except Exception:
+            extras["session"] = raw_session
+
+    return extras
