@@ -30,6 +30,12 @@ def test_flet_stack_is_pinned_and_open_with_filters_exist():
         item.get("scheme") == "file" and item.get("mimeType") == "video/*"
         for item in data_entries
     )
+    # Video only: audio open is intentionally not advertised.
+    assert not any(
+        str(item.get("mimeType", "")).startswith("audio/") for item in data_entries
+    )
+    permissions = data["tool"]["flet"]["android"]["permission"]
+    assert "android.permission.READ_MEDIA_AUDIO" not in permissions
 
 
 def test_pip_is_declared_not_required_and_injected_in_both_android_jobs():

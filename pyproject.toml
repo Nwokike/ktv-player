@@ -44,7 +44,6 @@ requestLegacyExternalStorage = "true"
 "android.permission.ACCESS_NETWORK_STATE" = true
 "android.permission.WAKE_LOCK" = true
 "android.permission.READ_MEDIA_VIDEO" = true
-"android.permission.READ_MEDIA_AUDIO" = true
 "android.permission.READ_MEDIA_VISUAL_USER_SELECTED" = true
 "android.permission.READ_EXTERNAL_STORAGE" = true
 "android.permission.WRITE_EXTERNAL_STORAGE" = true
@@ -66,16 +65,14 @@ key_alias = "upload"
 scheme = "ktv"
 host = "play"
 
-# Android's "Open with / Play with" chooser. The runtime route already
-# handles file:// and content://; these filters make Android offer KTV.
+# Android's "Open with / Play with" chooser. Video only: audio open caused
+# inconsistent launches and KTV is a video player, not a music player.
 [[tool.flet.android.activity.intent_filter]]
 actions = ["android.intent.action.VIEW"]
 categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
 data = [
     { scheme = "content", mimeType = "video/*" },
     { scheme = "file", mimeType = "video/*" },
-    { scheme = "content", mimeType = "audio/*" },
-    { scheme = "file", mimeType = "audio/*" },
 ]
 
 

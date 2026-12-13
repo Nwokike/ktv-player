@@ -31,10 +31,20 @@ _activity = None
 _auto_pip_warned = False
 
 
-def _get_activity():
+def _get_activity(refresh: bool = False):
     global _activity
+    if refresh:
+        _activity = None
     if _activity is not None:
-        return _activity
+        # After a Dart VM restart the cached wrapper can point at a destroyed
+        # Activity; finish()/setPictureInPictureParams() then silently target
+        # the dead instance (the "Can't find activity for token" log).
+        try:
+            if not _activity.isFinishing() and not _activity.isDestroyed():
+                return _activity
+        except Exception:
+            pass
+        _activity = None
     import os
 
     try:
@@ -53,8 +63,8 @@ def _get_activity():
             continue
         try:
             host = autoclass(cls_name)
-            activity = getattr(host, "mActivity", None) or getattr(
-                host, "mCurrentActivity", None
+            activity = getattr(host, "mCurrentActivity", None) or getattr(
+                host, "mActivity", None
             )
             if activity:
                 _activity = activity
@@ -165,12 +175,30 @@ def exit_app() -> bool:
     Flet's window.close() is a desktop-only no-op on Android (its Dart
     closeWindow() guards isDesktopPlatform()), so closing a deep-linked
     video requires finishing the activity directly."""
-    activity = _get_activity()
+    activity = _get_activity(refresh=True)
     if activity is None:
         return False
     try:
         activity.finish()
-        return True
     except Exception as ex:
-        logger.warning("exit_app failed: %s", ex)
-        return False
+        logger.warning("exit_app finish failed: %s", ex)
+    else:
+        try:
+            if activity.isFinishing():
+                return True
+        except Exception:
+            # Can't verify; fall through to the task-level exits rather than
+            # claiming success on a possibly stale wrapper.
+            pass
+    # finish() silently no-ops on a destroyed wrapper. Try the task-level
+    # exits on a fresh lookup before giving up.
+    activity = _get_activity(refresh=True)
+    if activity is not None:
+        for method in ("finishAndRemoveTask", "finishAffinity"):
+            try:
+                getattr(activity, method)()
+                return True
+            except Exception as ex:
+                logger.debug("exit_app %s failed: %s", method, ex)
+    logger.warning("exit_app could not finish the activity")
+    return False

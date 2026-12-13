@@ -309,7 +309,14 @@ class AdService:
             on_close=self._on_interstitial_close,
         )
 
-    async def show_interstitial(self) -> bool:
+    def has_preloaded_interstitial(self) -> bool:
+        """True only when an interstitial is already loaded and showable."""
+        return bool(
+            self.interstitial
+            and (self._ad_loaded_event is None or self._ad_loaded_event.is_set())
+        )
+
+    async def show_interstitial(self, preloaded_only: bool = False) -> bool:
         if not _HAS_FLET_ADS or state.is_premium or not self.page.platform.is_mobile():
             return False
         if not self._cooldown_ready():
@@ -317,6 +324,9 @@ class AdService:
                 "Interstitial skipped: %.0fs cooldown active",
                 time.monotonic() - self._last_interstitial_at,
             )
+            return False
+        if preloaded_only and not self.has_preloaded_interstitial():
+            logger.info("Interstitial skipped: no preloaded ad")
             return False
 
         # If we have a preloaded ad, wait for it to actually finish loading
@@ -356,6 +366,10 @@ class AdService:
                     _release_service(self.page.services, self.interstitial)
                     self.interstitial = None
                     self._shown_interstitial = None
+
+        if preloaded_only:
+            logger.info("Interstitial skipped: preloaded ad unavailable")
+            return False
 
         # If no ad is preloaded (or it failed), load and show a fresh ad on-demand
         logger.info("No preloaded ad ready. Loading fresh ad on-demand...")

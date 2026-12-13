@@ -52,6 +52,22 @@ _MEDIA_EXTENSIONS = (
     ".wav",
     ".ogg",
 )
+# Direct files bypass KTV's HLS rewriter; HLS/extensionless endpoints keep
+# the old header/referer proxy behavior.
+_DIRECT_MEDIA_EXTENSIONS = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".mov",
+    ".m4v",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".wav",
+    ".ogg",
+)
 
 
 def _is_external_local_route(route: str, parsed) -> bool:
@@ -648,9 +664,23 @@ class AppController:
                     referer_header = hdrs.get("Referer")
                 break
 
+        # KTV's HLS rewriter is for remote HLS/extensionless endpoints that
+        # need headers. Direct media files and loopback proxy URLs (AnimePahe's
+        # /segment, our own proxy) must pass through; wrapping a direct file
+        # made the proxy read it as a manifest and fail.
+        parsed_url = urllib.parse.urlparse(url)
+        host = (parsed_url.hostname or "").lower()
+        path = parsed_url.path.lower()
+        is_loopback = host in ("127.0.0.1", "localhost", "::1")
+        is_direct_media = path.endswith(_DIRECT_MEDIA_EXTENSIONS)
         resource_url = url
-        if self.hls_proxy and (
-            referer_header or headers or any(p in url for p in CDN_HEADER_OVERRIDES)
+        if (
+            self.hls_proxy
+            and not is_loopback
+            and not is_direct_media
+            and (
+                referer_header or headers or any(p in url for p in CDN_HEADER_OVERRIDES)
+            )
         ):
             resource_url = self.hls_proxy.get_proxy_url(
                 target_url=url,
@@ -779,6 +809,11 @@ class AppController:
         # re-enter PiP once the app is gone.
         await asyncio.to_thread(pip_service.set_auto_pip, False)
         exited = await asyncio.to_thread(pip_service.exit_app)
+        if not exited:
+            # The activity may still be settling after a Dart VM restart;
+            # one fresh retry is cheap and avoids a stuck player view.
+            await asyncio.sleep(0.2)
+            exited = await asyncio.to_thread(pip_service.exit_app)
         if not exited:
             try:
                 await self.page.window.close()

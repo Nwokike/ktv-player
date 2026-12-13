@@ -673,13 +673,19 @@ class ImmersivePlayer(ft.Stack):
     async def _notify_ended(self) -> None:
         if not self.control_url:
             return
-        await self._send_control_position()
+        # `ended` saves the final position AND stops the caller's serving
+        # session/foreground service in one request. Sending only `position`
+        # left AnimePahe's notification alive until its 180s idle timeout.
+        await self._control_position_call("ended")
         self.control_url = None
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
 
     async def _send_control_position(self) -> None:
+        await self._control_position_call("position")
+
+    async def _control_position_call(self, action: str) -> None:
         if not self.control_url:
             return
         query = urllib.parse.urlencode(
@@ -692,10 +698,10 @@ class ImmersivePlayer(ft.Stack):
         try:
             import httpx
 
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                await client.get(f"{self.control_url}position?{query}")
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.get(f"{self.control_url}{action}?{query}")
         except Exception:
-            logger.debug("control position callback failed", exc_info=True)
+            logger.debug("control %s callback failed", action, exc_info=True)
 
     async def _save_outgoing_position(self) -> None:
         """Persist the episode being replaced by next/previous.
@@ -732,20 +738,14 @@ class ImmersivePlayer(ft.Stack):
                 else "The previous episode is not available."
             )
             return
-        # Save the outgoing episode before the ad/switch resets the counters.
+        # Save the outgoing episode before the switch resets the counters.
         await self._save_outgoing_position()
-        # Ads belong to explicit episode starts, never to the episode that
-        # just ended. The ad service's global cooldown suppresses rapid taps.
-        if self.ad_service is not None and not self._is_closing:
-            try:
-                await asyncio.wait_for(
-                    self.ad_service.show_interstitial(), timeout=20.0
-                )
-            except Exception:
-                logger.debug("next/previous interstitial skipped", exc_info=True)
         if self._is_closing:
             return
+        # Switch first; a preloaded ad may then ride on top of the new video.
+        # Waiting for an ad (or loading one) here made next/previous feel dead.
         await self._switch_to_episode(data)
+        self._maybe_show_preloaded_ad()
 
     async def _switch_to_episode(self, data: dict) -> None:
         self.title = data.get("title") or self.title
@@ -779,7 +779,8 @@ class ImmersivePlayer(ft.Stack):
         self._position_saved = False
         self._is_final_error = False
         try:
-            await self.video.stop()
+            # Never let a wedged platform channel block an episode switch.
+            await asyncio.wait_for(self.video.stop(), timeout=2.0)
         except Exception:
             logger.debug("old episode stop failed", exc_info=True)
         try:
@@ -845,20 +846,10 @@ class ImmersivePlayer(ft.Stack):
         # never be a dead end, not even during the pre-roll ad.
         self._show_progress("Loading stream...")
 
-        # Show interstitial ad before playback, unless player was already closed
-        if self.ad_service and not self._is_closing:
-            try:
-                await asyncio.wait_for(
-                    self.ad_service.show_interstitial(),
-                    timeout=20.0,
-                )
-            except TimeoutError:
-                logger.warning("Ad timed out during playback start")
-            except Exception as ex:
-                logger.warning("Ad skipped due to error: %s", ex)
-
+        # Playback starts immediately. An ad is only shown afterwards, and
+        # only if it is already preloaded — a slow/missing ad must never delay
+        # or block the video.
         if self._is_closing:
-            logger.info("Playback cancelled — player closed during ad")
             return
 
         # Resolve YouTube URLs to direct streams (no yt-dlp binary needed).
@@ -892,6 +883,7 @@ class ImmersivePlayer(ft.Stack):
             ]
             self.video.update()
             await self.video.play()
+            self._maybe_show_preloaded_ad()
             self._start_watchdog()
             playing = await self.video.is_playing()
             if playing:
@@ -909,6 +901,23 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
+
+    def _maybe_show_preloaded_ad(self) -> None:
+        """Show an already-loaded interstitial after playback has started.
+
+        Never loads on demand and never blocks: if the ad is not ready, the
+        video simply continues. This is the owner's "ads must not delay the
+        video" rule.
+        """
+        ad = self.ad_service
+        if ad is None or self._is_closing:
+            return
+        try:
+            if not ad.has_preloaded_interstitial():
+                return
+            self.page.run_task(ad.show_interstitial, True)
+        except Exception:
+            logger.debug("preloaded interstitial not scheduled", exc_info=True)
 
     async def _cycle_speed(self):
         from components.player.handlers import cycle_speed
@@ -1457,7 +1466,8 @@ class ImmersivePlayer(ft.Stack):
             if self.video:
                 # 1. Async stop first — proper player cleanup
                 with contextlib.suppress(Exception):
-                    await self.video.stop()
+                    # A wedged native stop must not leave Back stuck forever.
+                    await asyncio.wait_for(self.video.stop(), timeout=2.0)
                 # 2. Clear playlist + update() — sync final cleanup
                 self.video.playlist = []
                 self.video.update()
