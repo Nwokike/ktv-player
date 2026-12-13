@@ -509,12 +509,14 @@ class ImmersivePlayer(ft.Stack):
     def _disable_auto_pip(self):
         self._disarm_auto_pip()
 
-        # Sync stop: clear playlist + update() queues a platform channel
-        # message that stops native playback immediately. No await needed.
+        # Never assign an empty playlist: flet-video 1.1.4's _updatePlaylist
+        # calls NativePlayer.remove on an empty list, throws RangeError, and
+        # corrupts the native player (observed SIGSEGV on close). Hiding the
+        # surface + stop()/unmount is the safe teardown.
         if self.video and not self._is_closing:
             self._is_closing = True
             try:
-                self.video.playlist = []
+                self.video.visible = False
                 self.video.update()
             except Exception:
                 pass
@@ -727,10 +729,20 @@ class ImmersivePlayer(ft.Stack):
         # never be a dead end, not even during the pre-roll ad.
         self._show_progress("Loading stream...")
 
-        # Playback starts immediately. An ad is only shown afterwards, and
-        # only if it is already preloaded — a slow/missing ad must never delay
-        # or block the video.
+        # Show interstitial ad before playback, unless player was already closed
+        if self.ad_service and not self._is_closing:
+            try:
+                await asyncio.wait_for(
+                    self.ad_service.show_interstitial(),
+                    timeout=20.0,
+                )
+            except TimeoutError:
+                logger.warning("Ad timed out during playback start")
+            except Exception as ex:
+                logger.warning("Ad skipped due to error: %s", ex)
+
         if self._is_closing:
+            logger.info("Playback cancelled — player closed during ad")
             return
 
         # Resolve YouTube URLs to direct streams (no yt-dlp binary needed).
@@ -764,7 +776,6 @@ class ImmersivePlayer(ft.Stack):
             ]
             self.video.update()
             await self.video.play()
-            self._maybe_show_preloaded_ad()
             self._start_watchdog()
             playing = await self.video.is_playing()
             if playing:
@@ -781,23 +792,6 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
-
-    def _maybe_show_preloaded_ad(self) -> None:
-        """Show an already-loaded interstitial after playback has started.
-
-        Never loads on demand and never blocks: if the ad is not ready, the
-        video simply continues. This is the owner's "ads must not delay the
-        video" rule.
-        """
-        ad = self.ad_service
-        if ad is None or self._is_closing:
-            return
-        try:
-            if not ad.has_preloaded_interstitial():
-                return
-            self.page.run_task(ad.show_interstitial, True)
-        except Exception:
-            logger.debug("preloaded interstitial not scheduled", exc_info=True)
 
     async def _cycle_speed(self):
         from components.player.handlers import cycle_speed
@@ -1348,8 +1342,10 @@ class ImmersivePlayer(ft.Stack):
                 with contextlib.suppress(Exception):
                     # A wedged native stop must not leave Back stuck forever.
                     await asyncio.wait_for(self.video.stop(), timeout=2.0)
-                # 2. Clear playlist + update() — sync final cleanup
-                self.video.playlist = []
+                # 2. Hide the surface. Do NOT assign an empty playlist:
+                # flet-video 1.1.4's NativePlayer.remove raises RangeError on
+                # an empty list and can corrupt native playback (SIGSEGV).
+                self.video.visible = False
                 self.video.update()
         except Exception as ex:
             logger.debug("Ignored error while stopping video on close: %s", ex)

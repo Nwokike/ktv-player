@@ -847,6 +847,17 @@ class AppController:
             notify_error("This file cannot be played.")
             return
 
+        # A warm Open With can arrive while a player is still alive. Close it
+        # before replacing the view stack so media_kit never owns two native
+        # players; the flet-video 1.1.4 teardown bug is far more likely to
+        # corrupt a live player when a second one starts.
+        for view in list(self.page.views):
+            for ctrl in self._view_children(view):
+                old_player = self._find_immersive_player(ctrl)
+                if old_player is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(old_player.handle_close(), timeout=3.0)
+
         logger.info("External media open: %s", candidate)
         await self.play_stream(
             candidate,
@@ -1038,11 +1049,16 @@ class AppController:
             with contextlib.suppress(Exception):
                 await teardown()
 
-        # Stop synchronously: clear playlist + update() queues a
-        # platform channel message that halts native playback immediately.
+        # Stop the native player, then hide it. Never assign an empty
+        # playlist: flet-video 1.1.4's NativePlayer.remove raises RangeError
+        # on an empty list and can corrupt native playback (SIGSEGV).
         try:
-            player.video.playlist = []
-            player.video.update()
+            video = getattr(player, "video", None)
+            if video is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(video.stop(), timeout=2.0)
+                video.visible = False
+                video.update()
         except Exception:
             pass
 
@@ -1144,8 +1160,9 @@ async def main(page: ft.Page):
                             player._is_closing = True
                             with contextlib.suppress(Exception):
                                 await player.video.stop()
-                            player.video.playlist = []
-                            player.video.update()
+                            with contextlib.suppress(Exception):
+                                player.video.visible = False
+                                player.video.update()
 
         shutdown_liveliness()
         shutdown_logos()

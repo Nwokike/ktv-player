@@ -1,5 +1,6 @@
 """Lifecycle tests for the external-player control API."""
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -45,3 +46,16 @@ async def test_notify_ended_calls_ended_and_clears_control():
     assert "position=42.000" in calls[0]
     assert "duration=100.000" in calls[0]
     assert player.control_url is None
+
+
+def test_no_empty_playlist_assignment():
+    """flet-video 1.1.4's NativePlayer.remove throws RangeError on an empty
+    playlist and corrupts native playback (SIGSEGV). Teardown must stop/hide
+    the Video, never assign playlist = []."""
+    root = Path(__file__).resolve().parent.parent / "src"
+    offenders = [
+        str(path.relative_to(root))
+        for path in root.rglob("*.py")
+        if "playlist = []" in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, offenders
