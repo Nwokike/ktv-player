@@ -11,7 +11,7 @@ from components.player.immersive_player import ImmersivePlayer
 @pytest.mark.asyncio
 async def test_notify_ended_calls_ended_and_clears_control():
     """Closing KTV must tell the caller the session ended, not just save a
-    position. The old implementation left AnimePahe's FGS/notification alive
+    position. The old implementation left the caller's FGS/notification alive
     until its 180s idle timeout."""
     player = ImmersivePlayer(
         resource="http://example.com/stream.m3u8",

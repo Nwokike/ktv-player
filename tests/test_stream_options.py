@@ -40,9 +40,13 @@ class TestResourcePinning:
             assert p.can_switch_quality is False, resource
 
     def test_loopback_playlist_can_still_be_probed(self):
-        p = self._player(resource="http://127.0.0.1:1234/playlist.m3u8?url=abc")
-        p.hls_proxy = mock.MagicMock()
-        assert p.can_switch_quality is True
+        for resource in (
+            "http://127.0.0.1:1234/playlist.m3u8?url=abc",
+            "http://127.0.0.1:1234/local/token/playlist.m3u?url=abc",
+        ):
+            p = self._player(resource=resource)
+            p.hls_proxy = mock.MagicMock()
+            assert p.can_switch_quality is True, resource
 
     def test_remote_direct_media_is_not_probed(self):
         p = self._player(resource="https://cdn.example/movie.mp4")

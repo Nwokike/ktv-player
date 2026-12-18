@@ -665,7 +665,7 @@ class AppController:
                 break
 
         # KTV's HLS rewriter is for remote HLS/extensionless endpoints that
-        # need headers. Direct media files and loopback proxy URLs (AnimePahe's
+        # need headers. Direct media files and loopback proxy URLs (e.g.
         # /segment, our own proxy) must pass through; wrapping a direct file
         # made the proxy read it as a manifest and fail.
         parsed_url = urllib.parse.urlparse(url)

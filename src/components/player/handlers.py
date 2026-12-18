@@ -10,6 +10,17 @@ from core.constants import STREAM_RECONNECT_MAX
 logger = logging.getLogger(__name__)
 
 
+def format_subtitle_delay(seconds: float) -> str:
+    """Human-readable subtitle delay, e.g. +0.5s / -0.1s / 0.0s."""
+    try:
+        value = round(float(seconds), 1)
+    except (TypeError, ValueError):
+        value = 0.0
+    if abs(value) < 0.05:
+        return "0.0s"
+    return f"{value:+.1f}s"
+
+
 async def cycle_speed(player_inst):
     """Cycle playback speed between 0.5x, 1.0x, 1.25x, 1.5x, 2.0x.
 
@@ -44,6 +55,47 @@ async def pick_subtitles(player_inst):
         player_inst.selected_subtitle = "auto"
 
     active_sub = player_inst.selected_subtitle
+
+    try:
+        initial_delay = float(getattr(player_inst, "_subtitle_delay", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        initial_delay = 0.0
+    delay_text = ft.Text(
+        f"Delay: {format_subtitle_delay(initial_delay)}",
+        size=14,
+        weight=ft.FontWeight.W_600,
+        color=AppColors.PRIMARY,
+    )
+
+    def _compact_button_style():
+        return ft.ButtonStyle(
+            padding=ft.Padding(4, 0, 4, 0),
+            visual_density=ft.VisualDensity.COMPACT,
+        )
+
+    def _show_delay(value):
+        delay_text.value = f"Delay: {format_subtitle_delay(value)}"
+        try:
+            delay_text.update()
+        except Exception:
+            pass
+
+    def _set_delay(value):
+        setter = getattr(player_inst, "set_subtitle_delay", None)
+        if callable(setter):
+            _show_delay(setter(value))
+
+    def _nudge_delay(delta):
+        adjuster = getattr(player_inst, "adjust_subtitle_delay", None)
+        if callable(adjuster):
+            _show_delay(adjuster(delta))
+
+    def _delay_button(label, delta):
+        return ft.TextButton(
+            label,
+            on_click=lambda e, d=delta: _nudge_delay(d),
+            style=_compact_button_style(),
+        )
 
     async def _select_auto(e=None):
         player_inst.selected_subtitle = "auto"
@@ -134,6 +186,40 @@ async def pick_subtitles(player_inst):
         inset_padding=ft.Padding(20, 24, 20, 16),
         content=ft.Column(
             controls=[
+                ft.Text(
+                    "Subtitle Sync",
+                    size=13,
+                    weight=ft.FontWeight.W_600,
+                    color=AppColors.PRIMARY,
+                ),
+                ft.Row(
+                    controls=[
+                        _delay_button("-0.5s", -0.5),
+                        _delay_button("-0.1s", -0.1),
+                        _delay_button("+0.1s", 0.1),
+                        _delay_button("+0.5s", 0.5),
+                    ],
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    spacing=0,
+                ),
+                ft.Row(
+                    controls=[
+                        delay_text,
+                        ft.TextButton(
+                            "Reset",
+                            on_click=lambda e: _set_delay(0.0),
+                            style=_compact_button_style(),
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    spacing=8,
+                ),
+                ft.Text(
+                    "Negative shows earlier · Positive shows later",
+                    size=11,
+                    color=AppColors.grey_dim(),
+                ),
+                ft.Divider(height=8),
                 ft.ListTile(
                     leading=ft.Icon(ft.Icons.SUBTITLES_ROUNDED, size=20),
                     title=ft.Text("Auto", size=14, weight=ft.FontWeight.W_500),
@@ -165,6 +251,7 @@ async def pick_subtitles(player_inst):
             ],
             tight=True,
             spacing=2,
+            scroll=ft.ScrollMode.AUTO,
         ),
         actions=[
             ft.TextButton("Cancel", on_click=_close_dialog),

@@ -50,6 +50,11 @@ _NON_HLS_MEDIA_SUFFIXES = (
 # _maybe_save_position_periodically).
 _POSITION_SAVE_INTERVAL = 10.0
 
+# Subtitle sync is a native mpv property (sub-delay), so a change rebuilds
+# the Video control once. Rapid taps coalesce into a single rebuild.
+_SUBTITLE_DELAY_LIMIT = 60.0
+_SUBTITLE_DELAY_DEBOUNCE_SEC = 0.25
+
 # Position saves started from will_unmount (a sync hook) can outlive the
 # page. They are tracked so app shutdown can await them instead of
 # leaving the write to a loop that is about to close.
@@ -195,6 +200,10 @@ class ImmersivePlayer(ft.Stack):
         self.subtitles = [t for t in (subtitles or []) if isinstance(t, dict)]
         self._subtitle_selection: int | str = 0 if self.subtitles else "auto"
         self._subtitle_applied = False
+        self._subtitle_delay: float = 0.0
+        self._applied_subtitle_delay: float = 0.0
+        self._subtitle_delay_task: asyncio.Task | None = None
+        self._subtitle_delay_lock = asyncio.Lock()
         self.control_url = control_url
         self.control_session = control_session
         self.from_deep_link = from_deep_link
@@ -351,17 +360,69 @@ class ImmersivePlayer(ft.Stack):
             weight=ft.FontWeight.W_600,
         )
 
-        self.video = fv.Video(
+        self.video = self._build_video(
+            autoplay=autoplay,
+            volume=volume,
+            muted=muted,
+        )
+
+        self.controls = [
+            ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
+            self.video,
+            self.overlay,
+        ]
+
+    def _mpv_properties(self, subtitle_delay: float | None = None) -> dict:
+        """mpv options fixed when the native player initializes.
+
+        flet-video 1.1.4 applies VideoConfiguration.mpv_properties only in
+        the native player's setup path (and exposes no runtime property
+        setter), so changing sub-delay requires rebuilding the Video control.
+        """
+        delay = self._subtitle_delay if subtitle_delay is None else subtitle_delay
+        props = {
+            "cache": "yes",
+            "cache-secs": 5,
+            "demuxer-max-bytes": "50M",
+            "demuxer-max-back-bytes": "10M",
+            "framedrop": "vo",
+            "hr-seek-framedrop": "yes",
+            # mpv default is 60s — dead hosts would spin the loading
+            # overlay for a minute with no error event. 10s makes
+            # failure deterministic (verified: mpv DOCS/man/options.rst).
+            "network-timeout": 10,
+        }
+        if abs(delay) >= 0.005:
+            # mpv --sub-delay: positive values make subtitles appear later.
+            props["sub-delay"] = f"{delay:.2f}"
+        return props
+
+    def _build_video(
+        self,
+        *,
+        autoplay: bool,
+        volume: float,
+        muted: bool,
+        playback_rate: float = 1.0,
+        fit: ft.BoxFit = ft.BoxFit.CONTAIN,
+        fullscreen: bool = False,
+        subtitle_track: fv.VideoSubtitleTrack | None = None,
+        playlist: list[fv.VideoMedia] | None = None,
+        subtitle_delay: float | None = None,
+    ) -> fv.Video:
+        return fv.Video(
             autoplay=autoplay,
             expand=True,
             volume=volume,
             muted=muted,
+            playback_rate=playback_rate,
             wakelock=True,
             filter_quality=ft.FilterQuality.LOW,
             pause_upon_entering_background_mode=True,
             resume_upon_entering_foreground_mode=True,
             playlist_mode=fv.PlaylistMode.NONE,
-            subtitle_track=fv.VideoSubtitleTrack.auto(),
+            playlist=list(playlist) if playlist is not None else [],
+            subtitle_track=subtitle_track or fv.VideoSubtitleTrack.auto(),
             subtitle_configuration=fv.VideoSubtitleConfiguration(
                 text_style=ft.TextStyle(
                     size=22.0,
@@ -380,21 +441,11 @@ class ImmersivePlayer(ft.Stack):
                 # codec" — auto-safe still uses MediaCodec when the device
                 # supports the codec, but falls back to software decoding
                 # instead of erroring out.
-                mpv_properties={
-                    "cache": "yes",
-                    "cache-secs": 5,
-                    "demuxer-max-bytes": "50M",
-                    "demuxer-max-back-bytes": "10M",
-                    "framedrop": "vo",
-                    "hr-seek-framedrop": "yes",
-                    # mpv default is 60s — dead hosts would spin the loading
-                    # overlay for a minute with no error event. 10s makes
-                    # failure deterministic (verified: mpv DOCS/man/options.rst).
-                    "network-timeout": 10,
-                },
+                mpv_properties=self._mpv_properties(subtitle_delay),
             ),
             fill_color=ft.Colors.BLACK,
-            fit=ft.BoxFit.CONTAIN,
+            fit=fit,
+            fullscreen=fullscreen,
             alignment=ft.Alignment.CENTER,
             title=self.title or "KTV Player",
             controls=self._build_controls(),
@@ -405,12 +456,6 @@ class ImmersivePlayer(ft.Stack):
             on_enter_fullscreen=self._on_enter_fullscreen,
             on_exit_fullscreen=self._on_exit_fullscreen,
         )
-
-        self.controls = [
-            ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
-            self.video,
-            self.overlay,
-        ]
 
     # --- Controls ---
 
@@ -428,6 +473,7 @@ class ImmersivePlayer(ft.Stack):
             if available != self.pip_available and self.video is not None:
                 self.pip_available = available
                 self.video.controls = self._build_controls()
+                self._apply_probed_stream_options()
                 self.video.update()
         except Exception:
             logger.debug("PiP availability refresh failed", exc_info=True)
@@ -449,6 +495,12 @@ class ImmersivePlayer(ft.Stack):
         if self._ad_task is not None and not self._ad_task.done():
             self._ad_task.cancel()
             self._ad_task = None
+        if (
+            self._subtitle_delay_task is not None
+            and not self._subtitle_delay_task.done()
+        ):
+            self._subtitle_delay_task.cancel()
+        self._subtitle_delay_task = None
         # Save position if not already saved
         if self.source_url and self._last_duration > 0 and self._last_position > 3:
             pos_sec = self._last_position
@@ -559,10 +611,14 @@ class ImmersivePlayer(ft.Stack):
 
     async def _on_enter_fullscreen(self, e):
         """Track fullscreen for in-player toast notifications."""
+        if self._is_stale_video_event(e):
+            return
         set_fullscreen_toast_active(True)
 
     async def _on_exit_fullscreen(self, e):
         """Track exiting fullscreen for in-player toast notifications."""
+        if self._is_stale_video_event(e):
+            return
         set_fullscreen_toast_active(False)
 
     def _build_controls(self) -> fv.AdaptiveVideoControls:
@@ -681,7 +737,7 @@ class ImmersivePlayer(ft.Stack):
             return
         # `ended` saves the final position AND stops the caller's serving
         # session/foreground service in one request. Sending only `position`
-        # left AnimePahe's notification alive until its 180s idle timeout.
+        # left the caller's notification alive until its 180s idle timeout.
         await self._control_position_call("ended")
         self.control_url = None
         if self._heartbeat_task is not None:
@@ -740,6 +796,206 @@ class ImmersivePlayer(ft.Stack):
                 pass
             return
         self._apply_source_subtitle()
+
+    # --- Subtitle sync (mpv sub-delay) ---
+
+    def set_subtitle_delay(self, seconds: float) -> float:
+        """Set subtitle delay in seconds (positive = subtitles later)."""
+        try:
+            value = float(seconds)
+        except (TypeError, ValueError):
+            return self._subtitle_delay
+        value = max(
+            -_SUBTITLE_DELAY_LIMIT,
+            min(_SUBTITLE_DELAY_LIMIT, round(value, 1)),
+        )
+        if abs(value) < 0.05:
+            value = 0.0
+        if value == self._subtitle_delay:
+            return value
+        self._subtitle_delay = value
+        self._schedule_subtitle_delay_apply()
+        return value
+
+    def adjust_subtitle_delay(self, delta: float) -> float:
+        """Nudge subtitle delay by delta seconds (e.g. ±0.1 or ±0.5)."""
+        return self.set_subtitle_delay(self._subtitle_delay + delta)
+
+    def _schedule_subtitle_delay_apply(self) -> None:
+        if self._is_closing or self.video is None:
+            return
+        if (
+            self._subtitle_delay_task is not None
+            and not self._subtitle_delay_task.done()
+        ):
+            return
+        page = self.safe_page
+        if page is None:
+            return
+        try:
+            self._subtitle_delay_task = page.run_task(self._apply_subtitle_delay)
+        except Exception:
+            logger.debug("Failed to schedule subtitle-delay rebuild", exc_info=True)
+            self._subtitle_delay_task = None
+
+    async def _apply_subtitle_delay(self) -> None:
+        try:
+            # Coalesce a burst of taps so the player reinitializes once.
+            await asyncio.sleep(_SUBTITLE_DELAY_DEBOUNCE_SEC)
+            if self._is_closing:
+                return
+            async with self._subtitle_delay_lock:
+                while not self._is_closing:
+                    if self._subtitle_delay == self._applied_subtitle_delay:
+                        return
+                    try:
+                        applied = await self._rebuild_video_for_subtitle_delay()
+                    except Exception:
+                        logger.warning(
+                            "Subtitle-delay player rebuild failed", exc_info=True
+                        )
+                        try:
+                            from utils.notifications import notify_warning
+
+                            notify_warning("Could not update subtitle sync.")
+                        except Exception:
+                            pass
+                        return
+                    if applied is None:
+                        return
+                    self._applied_subtitle_delay = applied
+                    if self._subtitle_delay == applied:
+                        return
+        finally:
+            self._subtitle_delay_task = None
+
+    async def _rebuild_video_for_subtitle_delay(self) -> float | None:
+        """Reinitialize the native player with the current mpv sub-delay.
+
+        flet-video 1.1.4 only passes mpv_properties to the native player
+        during setup, so a delay change replaces the Video control. Position,
+        play/pause state, speed, volume, fit and selected subtitle track are
+        preserved across the rebuild.
+        """
+        if self._is_closing:
+            return None
+        old_video = self.video
+        if old_video is None:
+            return None
+
+        position = None
+        duration = None
+        playing = None
+        try:
+            position = await asyncio.wait_for(
+                old_video.get_current_position(), timeout=0.8
+            )
+        except Exception:
+            pass
+        try:
+            duration = await asyncio.wait_for(old_video.get_duration(), timeout=0.8)
+        except Exception:
+            pass
+        try:
+            playing = await asyncio.wait_for(old_video.is_playing(), timeout=0.8)
+        except Exception:
+            pass
+        if self._is_closing:
+            return None
+
+        def _duration_seconds(value) -> float:
+            raw = getattr(value, "in_seconds", None)
+            try:
+                return float(raw) if raw is not None else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        pos_sec = _duration_seconds(position)
+        if pos_sec <= 0:
+            pos_sec = self._last_position
+        # Preserve a pending seek that has not been consumed yet.
+        if self._pending_seek is not None and pos_sec <= 3:
+            pos_sec = self._pending_seek
+        dur_sec = _duration_seconds(duration)
+        if dur_sec <= 0:
+            dur_sec = self._last_duration
+        if dur_sec > 0:
+            self._last_duration = dur_sec
+
+        if playing is None:
+            autoplay = not self._is_final_error
+        else:
+            autoplay = bool(playing) or (
+                not self._overlay_hidden and not self._is_final_error
+            )
+
+        delay = self._subtitle_delay
+        new_video = self._build_video(
+            autoplay=autoplay,
+            volume=getattr(old_video, "volume", 100.0),
+            muted=bool(getattr(old_video, "muted", False)),
+            playback_rate=getattr(old_video, "playback_rate", 1.0),
+            fit=getattr(old_video, "fit", ft.BoxFit.CONTAIN),
+            fullscreen=bool(getattr(old_video, "fullscreen", False)),
+            subtitle_track=(
+                getattr(old_video, "subtitle_track", None)
+                or fv.VideoSubtitleTrack.auto()
+            ),
+            playlist=[fv.VideoMedia(self.resource, http_headers=self.http_headers)],
+            subtitle_delay=delay,
+        )
+        if self._is_closing:
+            return None
+        if dur_sec > 0 and pos_sec > 3:
+            self._pending_seek = pos_sec
+
+        # Detach the outgoing control so late events cannot mutate the new
+        # session while Flet reconciles the replacement.
+        for handler_name in (
+            "on_duration_change",
+            "on_position_change",
+            "on_error",
+            "on_complete",
+            "on_enter_fullscreen",
+            "on_exit_fullscreen",
+        ):
+            try:
+                setattr(old_video, handler_name, None)
+            except Exception:
+                pass
+        self.video = new_video
+        if len(self.controls) > 1:
+            self.controls[1] = new_video
+        else:
+            self.controls = [
+                ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
+                new_video,
+                self.overlay,
+            ]
+
+        # _build_controls created fresh buttons; restore their labels and any
+        # already-probed quality/audio picker chips.
+        speed_text = getattr(self, "speed_text", None)
+        if speed_text is not None:
+            try:
+                speed_text.value = f"{self._speeds[self._speed_idx]}x"
+            except Exception:
+                pass
+        self._apply_probed_stream_options()
+        if self.safe_page is not None:
+            try:
+                register_fullscreen_toast(self.toast_chip, self.toast_text)
+            except Exception:
+                pass
+
+        if autoplay:
+            self._is_final_error = False
+            self._show_progress("Applying subtitle sync...")
+            self._start_watchdog()
+        else:
+            self._cancel_watchdog()
+            self._safe_update()
+        return delay
 
     async def start_playback(self):
         logger.info(
@@ -858,7 +1114,14 @@ class ImmersivePlayer(ft.Stack):
             return val
         return None
 
+    def _is_stale_video_event(self, e) -> bool:
+        """True when an event still belongs to a replaced Video control."""
+        control = getattr(e, "control", None) if e is not None else None
+        return isinstance(control, fv.Video) and control is not self.video
+
     def _on_duration_change(self, e: ft.ControlEvent | None = None):
+        if self._is_stale_video_event(e):
+            return
         if not self._overlay_hidden:
             self._hide_overlay()
         if e and getattr(e, "data", None) is not None:
@@ -868,6 +1131,8 @@ class ImmersivePlayer(ft.Stack):
         self._check_and_trigger_seek()
 
     def _on_pos_change(self, e: ft.ControlEvent | None = None):
+        if self._is_stale_video_event(e):
+            return
         if not self._overlay_hidden:
             self._hide_overlay()
         if e and getattr(e, "data", None) is not None:
@@ -1030,7 +1295,8 @@ class ImmersivePlayer(ft.Stack):
         `fetch_master()` reads the entire response body. Probing a direct or
         local download (especially a loopback `/local/....mkv`) would load
         the whole episode into memory. Loopback is probed only when the path
-        is an actual `.m3u8`; remote direct media suffixes are skipped.
+        is an HLS manifest (`.m3u8` or `.m3u`); remote direct media suffixes
+        are skipped.
         """
         if not self.hls_proxy or not self.source_url:
             return False
@@ -1040,7 +1306,7 @@ class ImmersivePlayer(ft.Stack):
         path = parsed.path.lower()
         host = (parsed.hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1"):
-            return path.endswith(".m3u8")
+            return path.endswith((".m3u8", ".m3u"))
         return not path.endswith(_NON_HLS_MEDIA_SUFFIXES)
 
     async def list_variants(self) -> list[dict]:
@@ -1188,39 +1454,39 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             pass
 
-    async def _probe_stream_options(self) -> None:
-        """Fetch variants/audio once playback is running; reveal the quality and audio
-        buttons in bottom bar only when the stream actually has options to pick."""
-        if not self.can_switch_quality or self._is_closing:
-            return
-        variants = await self.list_variants()
-        tracks = await self.list_audio_tracks() if variants else []
-        if self._is_closing:
-            return
+    def _apply_probed_stream_options(self) -> None:
+        """Reveal quality/audio picker chips from already-probed caches.
 
-        # Quality button
+        Controls are rebuilt whenever the Video control is replaced or the
+        PiP button toggles availability; without this, probed HLS quality and
+        audio chips vanish until the next full probe.
+        """
+        variants = self._variants_cache or []
+        tracks = self._audio_tracks_cache or []
         q_btn = getattr(self, "quality_btn", None)
         q_row = getattr(self, "quality_row", None)
         if q_btn is not None and q_row is not None and len(variants) > 1:
             q_btn.content = q_row
             q_btn.padding = ft.Padding(6, 3, 6, 3)
             self._refresh_quality_label()
-            try:
-                q_btn.update()
-            except Exception:
-                pass
-
-        # Audio button
         a_btn = getattr(self, "audio_btn", None)
         a_row = getattr(self, "audio_row", None)
         if a_btn is not None and a_row is not None and len(tracks) >= 2:
             a_btn.content = a_row
             a_btn.padding = ft.Padding(6, 3, 6, 3)
             self._refresh_audio_label()
-            try:
-                a_btn.update()
-            except Exception:
-                pass
+
+    async def _probe_stream_options(self) -> None:
+        """Fetch variants/audio once playback is running; reveal the quality and
+        audio buttons in bottom bar only when the stream actually has options."""
+        if not self.can_switch_quality or self._is_closing:
+            return
+        variants = await self.list_variants()
+        if variants:
+            await self.list_audio_tracks()
+        if self._is_closing:
+            return
+        self._apply_probed_stream_options()
 
     async def open_quality_picker(self) -> None:
         """Open the player settings dialog with Stream Quality & Audio options."""
@@ -1270,6 +1536,8 @@ class ImmersivePlayer(ft.Stack):
     # --- Error handling & retry ---
 
     def _on_error(self, e: ft.ControlEvent):
+        if self._is_stale_video_event(e):
+            return
         err_msg = str(e.data) if hasattr(e, "data") and e.data else str(e)
         logger.debug("on_error: %s", err_msg)
         if self._is_closing:
@@ -1359,6 +1627,8 @@ class ImmersivePlayer(ft.Stack):
             logger.debug("Saving playback position failed: %s", ex)
 
     def _on_complete(self, e: ft.ControlEvent):
+        if self._is_stale_video_event(e):
+            return
         # Video finished — nothing is playing, so PiP auto-enter is disarmed.
         self._disarm_auto_pip()
         if self.source_url:
@@ -1382,6 +1652,12 @@ class ImmersivePlayer(ft.Stack):
         self._is_final_error = True
         self._cancel_watchdog()
         self._disarm_auto_pip()
+        if (
+            self._subtitle_delay_task is not None
+            and not self._subtitle_delay_task.done()
+        ):
+            self._subtitle_delay_task.cancel()
+        self._subtitle_delay_task = None
         await self._save_current_position()
         if self.control_url:
             await self._notify_ended()

@@ -25,8 +25,8 @@ path = "src"
 [tool.flet.android]
 bundle_id = "ng.kiri.ktvplayer"
 # Compress native libraries in the APK. Modern packaging stores .so files
-# uncompressed, which roughly doubles the download size; AnimePahe and the
-# other apps use the same legacy packaging for ~30-40 MB APKs.
+# uncompressed, which roughly doubles the download size; legacy packaging
+# keeps split APKs around 30-40 MB.
 legacy_packaging = true
 dependencies = [
   "pyjnius"
