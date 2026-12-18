@@ -26,6 +26,26 @@ logger = logging.getLogger(__name__)
 # mpv's network-timeout (10s) usually errors out first with a real reason.
 _WATCHDOG_SECONDS = 20.0
 
+# Never probe these as HLS: fetch_master() reads the whole response body, so
+# probing a local/downloaded MKV/MP4 through the loopback URL pulls the entire
+# episode into memory and freezes the phone. Only real playlists are probed.
+_NON_HLS_MEDIA_SUFFIXES = (
+    ".mp4",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".mov",
+    ".m4v",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".wav",
+    ".ogg",
+    ".ts",
+    ".m4s",
+)
+
 # Periodic VOD position checkpoint interval (see
 # _maybe_save_position_periodically).
 _POSITION_SAVE_INTERVAL = 10.0
@@ -1005,9 +1025,23 @@ class ImmersivePlayer(ft.Stack):
 
     @property
     def can_switch_quality(self) -> bool:
-        return bool(self.hls_proxy) and self.source_url.startswith(
-            ("http://", "https://")
-        )
+        """True only for real HLS sources that are safe to inspect.
+
+        `fetch_master()` reads the entire response body. Probing a direct or
+        local download (especially a loopback `/local/....mkv`) would load
+        the whole episode into memory. Loopback is probed only when the path
+        is an actual `.m3u8`; remote direct media suffixes are skipped.
+        """
+        if not self.hls_proxy or not self.source_url:
+            return False
+        parsed = urllib.parse.urlparse(self.source_url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        path = parsed.path.lower()
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return path.endswith(".m3u8")
+        return not path.endswith(_NON_HLS_MEDIA_SUFFIXES)
 
     async def list_variants(self) -> list[dict]:
         """HLS master variants (cached). Empty for media playlists/non-HLS."""
