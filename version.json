@@ -1,9 +1,9 @@
 {
-  "build_number": 20,
-  "version": "2.2.0",
+  "build_number": 21,
+  "version": "2.3.0",
   "type": "update",
-  "title": "KTV Player 2.2.0",
-  "release_notes": "- In-player Quality switching for multi-variant HLS streams\n- In-player Audio Track selection with language labels\n- Android Picture-in-Picture (button + auto-enter while playing)\n- Auto-resume for VOD and local videos, with periodic checkpoints\n- Resume survives the Android system back gesture\n- In-player toast notifications work in fullscreen on phones\n- Rebuilt playback retry system — never a dead-end overlay\n- Full-title display in the player (no shrinking)\n- Deep links open fast and exit back to the calling app",
+  "title": "KTV Player 2.3.0",
+  "release_notes": "- KTV Player appears in Android's Open with / Play with chooser for local video files — local playback opens straight in the player and closes back to the calling app\n- Deep links from compatible external apps can carry subtitle tracks and a resume position; playback starts directly in the player\n- Subtitle sync adjustment in the Subtitles dialog: shift subtitles earlier or later in 0.1s / 0.5s steps and reset to zero\n- Picture-in-Picture is back on phones: the manifest flag is verified in both APK and AAB builds\n- Interstitials now request after playback starts with a 30-second global cooldown and never delay the video\n- Downloaded and local MKV/MP4 playback no longer freezes from whole-file HLS probing; .m3u8 and .m3u playlists both work\n- System Back now saves and closes cleanly from deep links and the player, without the blank-screen/crash path\n- Flet 1.1.4 across the stack",
   "mandatory": false,
   "github_url": "https://github.com/Nwokike/ktv-player/releases/latest"
 }
