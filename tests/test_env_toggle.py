@@ -25,8 +25,10 @@ def _patch_services():
     ads.gather_consent.return_value = None
     ads.preload_interstitial.return_value = None
 
-    premium = mock.AsyncMock()
-    premium.restore.return_value = None
+    premium = mock.Mock()
+    premium.load_local = mock.AsyncMock(return_value=None)
+    premium.restore = mock.AsyncMock(return_value=None)
+    premium.reconcile = mock.AsyncMock(return_value=None)
 
     with (
         mock.patch("src.main.db_manager", dbm),

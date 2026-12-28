@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 
 class AdService:
-    BANNER_ID = "ca-app-pub-5679949845754640/5591770463"
     INTERSTITIAL_ID = "ca-app-pub-5679949845754640/8701238822"
     NATIVE_ID = "ca-app-pub-5679949845754640/3451279517"
     # One global cooldown, armed only by a successful show.
@@ -59,9 +58,6 @@ class AdService:
         self._can_request_ads: bool = True
         self._is_shutting_down: bool = False
         self.privacy_options_required: bool = False
-
-    def get_banner_unit_id(self) -> str:
-        return self.BANNER_ID
 
     def get_interstitial_unit_id(self) -> str:
         return self.INTERSTITIAL_ID

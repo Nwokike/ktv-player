@@ -1,4 +1,4 @@
-"""ChannelGrid — paginated grid with interleaved banner ads."""
+"""ChannelGrid — paginated grid with interleaved native ad slots."""
 
 from collections.abc import Callable
 

@@ -388,11 +388,9 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             self.pip_available = False
 
-        self._retry_count = 0
         self._reconnect_count = 0
         self._is_final_error = False
         self._is_closing = False
-        self._was_closed_during_ad = False
         # Playback state: flet-video/media_kit emits zero duration/position
         # and a spurious `complete` while the native playlist initializes.
         # Only positive progress marks the session started; overlay hiding,
@@ -405,6 +403,9 @@ class ImmersivePlayer(ft.Stack):
         # Auto-PiP is armed (True) only while video is actually playing.
         self._pip_active = False
         self._watchdog_task: asyncio.Task | None = None
+        self._controls_refresh_task: asyncio.Task | None = None
+        self._page_resize_previous = None
+        self._page_resize_handler = None
 
         # Overlay Controls
         self.status_text = ft.Text(
@@ -670,7 +671,7 @@ class ImmersivePlayer(ft.Stack):
                 pass
         if self._subtitle_selection == "embedded" and self._embedded_subtitle_id:
             self._pending_embedded_subtitle_id = self._embedded_subtitle_id
-        self._apply_probed_stream_options()
+        self._apply_probed_stream_options(sync_video_control=False)
         if self.safe_page is not None:
             try:
                 register_fullscreen_toast(self.toast_chip, self.toast_text)
@@ -679,6 +680,111 @@ class ImmersivePlayer(ft.Stack):
         return new_video
 
     # --- Controls ---
+
+    def _title_slot_width(self) -> float:
+        """Bounded width for the top-bar title on the current page width.
+
+        The media_kit top bar is a flat Flutter Row whose children get
+        unbounded width; the title therefore needs an explicit width for
+        TextOverflow.ELLIPSIS/one-line truncation to work. Recomputed when
+        controls are rebuilt on resize/fullscreen transitions.
+        """
+        page = self.safe_page
+        width = getattr(page, "width", None)
+        if isinstance(width, (int, float)) and width > 0:
+            button_slots = 3 if self.show_favorite_button else 2
+            # 32 horizontal bar margin + compact icon buttons + spacing.
+            reserve = 32 + button_slots * 48 + 24
+            return max(72.0, float(width) - reserve)
+        return 200.0
+
+    def _refresh_controls_in_place(self) -> None:
+        """Rebuild the Video.controls config without replacing the Video.
+
+        Dynamic mutations of nested controls (quality/audio chips) inside
+        media_kit's controls bar do not repaint reliably on Android. A fresh
+        controls object + Video.update() reparses the bar while preserving the
+        same native player and playback state.
+        """
+        if self._is_closing or self.video is None:
+            return
+        try:
+            self.video.controls = self._build_controls()
+            self._apply_probed_stream_options(sync_video_control=False)
+            if self.safe_page is not None:
+                try:
+                    register_fullscreen_toast(self.toast_chip, self.toast_text)
+                except Exception:
+                    pass
+            self.video.update()
+        except Exception:
+            logger.debug("Controls refresh failed", exc_info=True)
+            self._safe_update()
+
+    def _schedule_controls_refresh(self, delay: float = 0.12) -> None:
+        if self._is_closing or self.video is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if (
+            self._controls_refresh_task is not None
+            and not self._controls_refresh_task.done()
+        ):
+            self._controls_refresh_task.cancel()
+
+        async def _refresh():
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if not self._is_closing and self.video is not None:
+                    self._refresh_controls_in_place()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Scheduled controls refresh failed", exc_info=True)
+
+        self._controls_refresh_task = loop.create_task(_refresh())
+
+    def _install_page_resize_hook(self) -> None:
+        page = self.safe_page
+        if page is None or self._page_resize_handler is not None:
+            return
+        try:
+            previous = getattr(page, "on_resize", None)
+        except Exception:
+            previous = None
+
+        def _on_page_resize(e):
+            self._schedule_controls_refresh()
+            if previous is not None:
+                try:
+                    result = previous(e)
+                    if result is not None and hasattr(result, "__await__"):
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(result)
+                except Exception:
+                    logger.debug("Previous page resize handler failed", exc_info=True)
+
+        try:
+            self._page_resize_previous = previous
+            self._page_resize_handler = _on_page_resize
+            page.on_resize = _on_page_resize
+        except Exception:
+            self._page_resize_previous = None
+            self._page_resize_handler = None
+
+    def _remove_page_resize_hook(self) -> None:
+        page = self.safe_page
+        if page is not None and self._page_resize_handler is not None:
+            try:
+                if getattr(page, "on_resize", None) is self._page_resize_handler:
+                    page.on_resize = self._page_resize_previous
+            except Exception:
+                pass
+        self._page_resize_previous = None
+        self._page_resize_handler = None
 
     def _refresh_pip_availability(self) -> None:
         """Recompute PiP support after the Activity bridge is available.
@@ -693,9 +799,7 @@ class ImmersivePlayer(ft.Stack):
             available = is_pip_supported()
             if available != self.pip_available and self.video is not None:
                 self.pip_available = available
-                self.video.controls = self._build_controls()
-                self._apply_probed_stream_options()
-                self.video.update()
+                self._refresh_controls_in_place()
         except Exception:
             logger.debug("PiP availability refresh failed", exc_info=True)
 
@@ -703,13 +807,24 @@ class ImmersivePlayer(ft.Stack):
         super().did_mount()
         # The toast chip was created by build_player_controls() in __init__
         register_fullscreen_toast(self.toast_chip, self.toast_text)
+        self._install_page_resize_hook()
         self._refresh_pip_availability()
+        # Initial controls were built before the page width was known; refresh
+        # once mounted so the bounded title uses the real viewport width.
+        self._schedule_controls_refresh(delay=0.0)
 
     def will_unmount(self):
         super().will_unmount()
         unregister_fullscreen_toast()
         self._cancel_watchdog()
         self._disable_auto_pip()
+        self._remove_page_resize_hook()
+        if (
+            self._controls_refresh_task is not None
+            and not self._controls_refresh_task.done()
+        ):
+            self._controls_refresh_task.cancel()
+        self._controls_refresh_task = None
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
@@ -836,16 +951,18 @@ class ImmersivePlayer(ft.Stack):
             logger.debug("Entering PiP failed: %s", ex)
 
     async def _on_enter_fullscreen(self, e):
-        """Track fullscreen for in-player toast notifications."""
+        """Track fullscreen and refresh controls layout for the new size."""
         if self._is_stale_video_event(e):
             return
         set_fullscreen_toast_active(True)
+        self._schedule_controls_refresh()
 
     async def _on_exit_fullscreen(self, e):
-        """Track exiting fullscreen for in-player toast notifications."""
+        """Track exiting fullscreen and refresh controls layout."""
         if self._is_stale_video_event(e):
             return
         set_fullscreen_toast_active(False)
+        self._schedule_controls_refresh()
 
     def _build_controls(self) -> fv.AdaptiveVideoControls:
         from components.player.controls import build_player_controls
@@ -1906,8 +2023,15 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             pass
 
-    def _apply_probed_stream_options(self) -> None:
-        """Reveal quality/audio chips from probed HLS/native tracks."""
+    def _apply_probed_stream_options(self, *, sync_video_control: bool = True) -> None:
+        """Reveal quality/audio chips from probed HLS/native tracks.
+
+        ``sync_video_control`` rebuilds the media_kit controls bar in place
+        (same Video/native player) when chip visibility or labels change. This
+        is required on Android: mutating nested controls inside the existing
+        bar alone does not repaint. Call with False while a fresh Video
+        control is being assembled (its controls already get populated).
+        """
         variants = self._variants_cache or []
         tracks = self._audio_tracks_cache or []
         # Show the chip whenever any quality choice is known, including a
@@ -1920,12 +2044,16 @@ class ImmersivePlayer(ft.Stack):
         q_btn = getattr(self, "quality_btn", None)
         q_row = getattr(self, "quality_row", None)
         if q_btn is not None and q_row is not None:
+            was_visible = q_btn.content is not None
             if has_quality:
                 q_btn.content = q_row
                 q_btn.padding = ft.Padding(6, 3, 6, 3)
-                changed = True
+                old_label = getattr(getattr(self, "quality_text", None), "value", None)
                 self._refresh_quality_label()
-            elif q_btn.content is not None:
+                new_label = getattr(getattr(self, "quality_text", None), "value", None)
+                if not was_visible or new_label != old_label:
+                    changed = True
+            elif was_visible:
                 q_btn.content = None
                 q_btn.padding = 0
                 changed = True
@@ -1936,12 +2064,16 @@ class ImmersivePlayer(ft.Stack):
         a_btn = getattr(self, "audio_btn", None)
         a_row = getattr(self, "audio_row", None)
         if a_btn is not None and a_row is not None:
+            was_visible = a_btn.content is not None
             if has_audio:
                 a_btn.content = a_row
                 a_btn.padding = ft.Padding(6, 3, 6, 3)
-                changed = True
+                old_label = getattr(getattr(self, "audio_text", None), "value", None)
                 self._refresh_audio_label()
-            elif a_btn.content is not None:
+                new_label = getattr(getattr(self, "audio_text", None), "value", None)
+                if not was_visible or new_label != old_label:
+                    changed = True
+            elif was_visible:
                 a_btn.content = None
                 a_btn.padding = 0
                 changed = True
@@ -1950,9 +2082,10 @@ class ImmersivePlayer(ft.Stack):
                 except Exception:
                     pass
         if changed:
-            # Android needs the parent tree updated too so the newly-populated
-            # chip repaints without opening Settings first.
-            self._safe_update()
+            if sync_video_control and not self._is_closing and self.video is not None:
+                self._refresh_controls_in_place()
+            else:
+                self._safe_update()
 
     async def _refresh_native_tracks(self) -> None:
         """Query native tracks/outputs once (events may be missed on some builds)."""

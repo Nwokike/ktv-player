@@ -23,20 +23,28 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
     speed_container.tab_index = 0
     player_inst.speed_container = speed_container
 
+    btn_style = ft.ButtonStyle(
+        padding=ft.Padding(0, 0, 0, 0),
+        visual_density=ft.VisualDensity.COMPACT,
+    )
+
     back_btn = ft.IconButton(
         icon=ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
         icon_color=ft.Colors.WHITE,
+        icon_size=20,
+        padding=0,
+        visual_density=ft.VisualDensity.COMPACT,
+        style=btn_style,
         tooltip="Back",
         on_click=lambda e: player_inst.page.run_task(player_inst._on_back, e),
     )
 
-    # Full title, no width machinery — the bar clips whatever doesn't fit.
-    # (Every dynamic-resizing attempt since v2.0 failed across
-    # rotation/fullscreen; the player now shows the name as-is.)
     title_text = ft.Text(
         player_inst.title or "Now Playing",
         color=ft.Colors.WHITE,
         weight=ft.FontWeight.W_500,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
     )
     player_inst.title_text = title_text
 
@@ -63,11 +71,28 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
     player_inst.toast_chip = toast_chip
     player_inst.toast_text = toast_text
 
-    # Toast overlays the title slot so it needs no extra bar width
-    title_slot = ft.Stack(
-        controls=[title_text, toast_chip],
-        alignment=ft.Alignment.CENTER,
+    # Toast overlays the title slot so it needs no extra bar width. The title
+    # slot gets a bounded width so TextOverflow.ELLIPSIS actually truncates
+    # and reflows when controls are rebuilt on fullscreen/resize.
+    title_width = 200.0
+    get_title_width = getattr(player_inst, "_title_slot_width", None)
+    if callable(get_title_width):
+        try:
+            candidate = get_title_width()
+            if isinstance(candidate, (int, float)) and candidate > 0:
+                title_width = float(candidate)
+        except Exception:
+            pass
+    title_slot = ft.Container(
+        width=title_width,
+        clip_behavior=ft.ClipBehavior.HARD_EDGE,
+        alignment=ft.Alignment.CENTER_LEFT,
+        content=ft.Stack(
+            controls=[title_text, toast_chip],
+            alignment=ft.Alignment.CENTER_LEFT,
+        ),
     )
+    player_inst.title_slot = title_slot
 
     # Quality chip (in bottom controls before speed): appears once stream
     # options are detected. Opening it uses the same Player Settings dialog
@@ -140,11 +165,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
     is_fav = player_inst.resource in (state.favorites or [])
     fav_color = AppColors.PRIMARY if is_fav else ft.Colors.WHITE
     fav_icon = ft.Icons.STAR_ROUNDED if is_fav else ft.Icons.STAR_BORDER_ROUNDED
-
-    btn_style = ft.ButtonStyle(
-        padding=ft.Padding(0, 0, 0, 0),
-        visual_density=ft.VisualDensity.COMPACT,
-    )
 
     fav_btn = ft.IconButton(
         icon=fav_icon,
@@ -272,6 +292,9 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
             top_button_bar=[
                 back_btn,
                 title_slot,
+                fv.VideoSpacer(),
+                *([fav_btn] if show_fav else []),
+                camera_btn,
             ],
             bottom_button_bar=[
                 fv.VideoPositionIndicator(
@@ -281,8 +304,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                 quality_btn,
                 audio_btn,
                 speed_container,
-                *([fav_btn] if show_fav else []),
-                camera_btn,
                 sub_btn,
                 settings_btn,
                 *([pip_btn] if pip_btn else []),
@@ -306,6 +327,9 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
             top_button_bar=[
                 back_btn,
                 title_slot,
+                fv.VideoSpacer(),
+                *([fav_btn] if show_fav else []),
+                camera_btn,
             ],
             bottom_button_bar=[
                 fv.VideoVolumeButton(slider_width=80, icon_color=ft.Colors.WHITE),
@@ -317,8 +341,6 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                 quality_btn,
                 audio_btn,
                 speed_container,
-                *([fav_btn] if show_fav else []),
-                camera_btn,
                 sub_btn,
                 settings_btn,
                 fv.VideoFullscreenButton(icon_color=ft.Colors.WHITE, icon_size=18.0),

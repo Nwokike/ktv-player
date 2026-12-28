@@ -17,6 +17,12 @@ _SCAN_LOCK = asyncio.Lock()
 _CONSENT_WAIT_POLLS = 20
 _prewarm_task: asyncio.Task | None = None
 
+
+def _next_thumbnail_revision(current: int) -> int:
+    """Advance the prewarm refresh revision so LocalScreen re-renders."""
+    return current + 1
+
+
 from components.empty_state import EmptyState
 from components.folder_expansion_tile import FolderExpansionTile
 from components.header import Header
@@ -142,7 +148,7 @@ def LocalScreen() -> Control:
                 # and the new previews render. A list copy would compare
                 # equal to the old state (same mutated objects) and be
                 # ignored by use_state, so bump a revision instead.
-                set_thumbnails_version(lambda v: v + 1)
+                set_thumbnails_version(_next_thumbnail_revision)
         except Exception:
             logger.debug("Thumbnail prewarm failed", exc_info=True)
 

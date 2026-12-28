@@ -1,5 +1,7 @@
 """Regression tests for Android playback/quality, local orientation, ads and logs."""
 
+import ast
+import asyncio
 import inspect
 import logging
 from types import SimpleNamespace
@@ -170,6 +172,136 @@ class TestQualityProbeAndLiveDetection:
         assert p._variants_cache
         assert p.quality_btn.content is p.quality_row
 
+    def test_option_discovery_rebuilds_controls_without_replacing_video(self):
+        p = _player(resource="https://cdn.example/live/master.m3u8")
+        p._mock_page = SimpleNamespace(width=800, on_resize=None)
+        p.video.update = mock.Mock()
+        p.video.controls = p.video.controls  # keep current real controls
+        old_video = p.video
+        old_controls = old_video.controls
+        p._variants_cache = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
+
+        with mock.patch.object(
+            p,
+            "_replace_video_control",
+            side_effect=AssertionError("must not replace/restart the Video"),
+        ):
+            p._apply_probed_stream_options()
+
+        assert p.video is old_video
+        assert p.video.controls is not old_controls
+        assert p.quality_btn.content is p.quality_row
+        p.video.update.assert_called_once()
+
+        # An unchanged second apply must not rebuild the bar again.
+        refreshed_controls = p.video.controls
+        p._apply_probed_stream_options()
+        assert p.video.controls is refreshed_controls
+        assert p.video.update.call_count == 1
+
+    def test_media_tracks_change_reveals_audio_chip_without_replacing_video(self):
+        p = _player(resource="/storage/emulated/0/Movies/clip.mp4")
+        p.video.update = mock.Mock()
+        old_video = p.video
+        event = SimpleNamespace(
+            control=p.video,
+            audio=[
+                SimpleNamespace(id="a1", title="English", selected=True),
+                SimpleNamespace(id="a2", title="French", selected=False),
+            ],
+            video=[],
+            subtitle=[],
+        )
+        with mock.patch.object(
+            p,
+            "_replace_video_control",
+            side_effect=AssertionError("must not replace/restart the Video"),
+        ):
+            p._on_media_tracks_change(event)
+
+        assert p.video is old_video
+        assert p.audio_btn.content is p.audio_row
+        p.video.update.assert_called_once()
+
+
+class TestControlRefreshAndTitleLayout:
+    def test_title_width_tracks_page_width_and_favorites_visibility(self):
+        p = _player()
+        p._mock_page = SimpleNamespace(width=360)
+        portrait = p._title_slot_width()
+        assert 72 <= portrait <= 360
+
+        p._mock_page.width = 800
+        landscape = p._title_slot_width()
+        assert landscape > portrait
+
+        p.show_favorite_button = False
+        without_fav = p._title_slot_width()
+        assert without_fav > landscape
+
+    def test_page_resize_hook_chains_and_restores_previous_handler(self):
+        p = _player()
+        calls = []
+        previous = mock.Mock(side_effect=lambda e: calls.append(e))
+        page = SimpleNamespace(width=360, on_resize=previous)
+        p._mock_page = page
+        p._schedule_controls_refresh = mock.Mock()
+
+        p._install_page_resize_hook()
+        assert page.on_resize is not previous
+        event = SimpleNamespace(width=800, height=400)
+        page.on_resize(event)
+        p._schedule_controls_refresh.assert_called_once()
+        assert calls == [event]
+
+        p._remove_page_resize_hook()
+        assert page.on_resize is previous
+
+    @pytest.mark.asyncio
+    async def test_fullscreen_transitions_schedule_controls_refresh(self):
+        p = _player()
+        p._schedule_controls_refresh = mock.Mock()
+        await p._on_enter_fullscreen(None)
+        await p._on_exit_fullscreen(None)
+        assert p._schedule_controls_refresh.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_scheduled_controls_refresh_runs_in_place(self):
+        p = _player()
+        p._refresh_controls_in_place = mock.Mock()
+        p._schedule_controls_refresh(delay=0)
+        await asyncio.sleep(0.01)
+        p._refresh_controls_in_place.assert_called_once()
+
+
+def _native_slot_specs(module):
+    """Collect literal NativeAdSlot keyword args via AST (formatting-independent)."""
+    tree = ast.parse(inspect.getsource(module))
+    specs = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = (
+            func.id
+            if isinstance(func, ast.Name)
+            else func.attr
+            if isinstance(func, ast.Attribute)
+            else None
+        )
+        if name != "NativeAdSlot":
+            continue
+        spec = {}
+        for kw in node.keywords:
+            if not kw.arg:
+                continue
+            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                spec[kw.arg] = kw.value.value
+            else:
+                spec[kw.arg] = ast.unparse(kw.value)
+        specs.append(spec)
+    return specs
+
 
 class TestAdPlacementsAndTemplates:
     def test_ad_slots_match_requested_medium_first_placement(self):
@@ -182,36 +314,101 @@ class TestAdPlacementsAndTemplates:
             settings_screen,
         )
 
-        home = inspect.getsource(home_screen)
-        assert 'NativeAdSlot(slot_key="home-top", variant="small")' in home
+        assert _native_slot_specs(home_screen) == [
+            {"slot_key": "home-top", "variant": "small"}
+        ]
 
-        grid = inspect.getsource(channel_grid)
-        assert 'slot_key=f"grid-inline-{current_page}-{chunk_start}"' in grid
-        assert 'slot_key=f"grid-bottom-{current_page}", variant="medium"' in grid
-        assert 'variant="small"' not in grid
+        grid_specs = _native_slot_specs(channel_grid)
+        assert grid_specs
+        assert all(spec.get("variant") == "medium" for spec in grid_specs)
+        assert any("grid-inline-" in spec.get("slot_key", "") for spec in grid_specs)
+        assert any("grid-bottom-" in spec.get("slot_key", "") for spec in grid_specs)
 
-        search = inspect.getsource(search_screen)
-        assert 'NativeAdSlot(slot_key="search-top", variant="small")' in search
-        assert 'NativeAdSlot(slot_key="search-local", variant="medium")' in search
+        assert {
+            (spec.get("slot_key"), spec.get("variant"))
+            for spec in _native_slot_specs(search_screen)
+        } == {
+            ("search-top", "small"),
+            ("search-local", "medium"),
+        }
 
-        settings = inspect.getsource(settings_screen)
-        assert 'NativeAdSlot(slot_key="settings-top", variant="medium")' in settings
-        assert 'NativeAdSlot(slot_key="settings-bottom", variant="small")' in settings
-        assert 'NativeAdSlot(slot_key="settings-about", variant="medium")' in settings
+        settings_specs = _native_slot_specs(settings_screen)
+        assert {
+            (spec.get("slot_key"), spec.get("variant")) for spec in settings_specs
+        } == {
+            ("settings-top", "medium"),
+            ("settings-bottom", "small"),
+            ("settings-about", "medium"),
+        }
 
-        local = inspect.getsource(local_screen)
-        assert 'NativeAdSlot(slot_key="local-mid", variant="medium")' in local
-        assert 'NativeAdSlot(slot_key="local-bottom", variant="medium")' in local
+        local_specs = _native_slot_specs(local_screen)
+        assert {
+            (spec.get("slot_key"), spec.get("variant")) for spec in local_specs
+        } == {
+            ("local-mid", "medium"),
+            ("local-bottom", "medium"),
+        }
 
-        history = inspect.getsource(recently_watched_screen)
-        assert 'NativeAdSlot(slot_key="history-inline", variant="small")' in history
+        assert _native_slot_specs(recently_watched_screen) == [
+            {"slot_key": "history-inline", "variant": "small"}
+        ]
 
-    def test_local_prewarm_refresh_uses_revision_counter(self):
+    def test_local_prewarm_refresh_uses_revision_helper(self):
         from screens import local_screen
 
-        src = inspect.getsource(local_screen)
-        assert "set_thumbnails_version(lambda v: v + 1)" in src
-        assert "set_folders(lambda" not in src
+        assert local_screen._next_thumbnail_revision(0) == 1
+        assert local_screen._next_thumbnail_revision(7) == 8
+
+        tree = ast.parse(inspect.getsource(local_screen))
+        prewarm = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "_prewarm"
+        )
+        called = {
+            node.func.id
+            for node in ast.walk(prewarm)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        assert "set_thumbnails_version" in called
+        assert "set_folders" not in called
+
+    def test_native_ad_slot_behavior_gates_and_delegates(self):
+        from components.native_ad import NativeAdSlot
+
+        impl = NativeAdSlot.__component_impl__
+        ad = ft.Text("ad")
+        service = mock.Mock()
+        service.build_native_ad.return_value = ad
+        page = SimpleNamespace(ad_service=service)
+        state = SimpleNamespace(ads_ready=True, is_premium=False)
+
+        with (
+            mock.patch("components.native_ad.ft.use_context", return_value=state),
+            mock.patch.object(ft, "context", SimpleNamespace(page=page), create=True),
+            mock.patch(
+                "components.native_ad.AppColors.get_card_bg", return_value="#000000"
+            ),
+            mock.patch(
+                "components.native_ad.AppColors.get_border_color",
+                return_value="#FFFFFF",
+            ),
+        ):
+            control = impl(slot_key="home-top", variant="small")
+            assert control.content is ad
+            service.build_native_ad.assert_called_once_with(
+                page, variant="small", slot_key="home-top"
+            )
+
+            state.ads_ready = False
+            hidden = impl(slot_key="home-top", variant="small")
+            assert hidden.visible is False
+
+            state.ads_ready = True
+            state.is_premium = True
+            hidden_premium = impl(slot_key="home-top", variant="small")
+            assert hidden_premium.visible is False
 
     def test_native_ad_builder_supports_small_and_medium(self):
         try:

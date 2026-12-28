@@ -644,6 +644,14 @@ async def open_player_settings(player_inst):
             stream_divider.update()
         except Exception:
             pass
+        # Late discovery through Settings should also refresh the in-player
+        # chips (same controls-rebuild path as automatic probing).
+        apply_options = getattr(player_inst, "_apply_probed_stream_options", None)
+        if callable(apply_options):
+            try:
+                apply_options()
+            except Exception:
+                pass
 
     def _close_dialog(e=None):
         try:

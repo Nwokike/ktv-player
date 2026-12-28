@@ -2,6 +2,8 @@
 
 from unittest import mock
 
+import flet as ft
+
 from components.player.controls import build_player_controls
 
 
@@ -23,7 +25,11 @@ def _fav_buttons(bar):
     ]
 
 
-def test_fav_button_shown_by_default():
+def _camera_buttons(bar):
+    return [c for c in (bar or []) if getattr(c, "tooltip", None) == "Take Snapshot"]
+
+
+def test_fav_and_camera_buttons_are_in_top_bar():
     import flet_video as fv
 
     player = mock.MagicMock()
@@ -31,8 +37,11 @@ def test_fav_button_shown_by_default():
     player.show_favorite_button = True
     controls = build_player_controls(player)
     assert isinstance(controls, fv.AdaptiveVideoControls)
-    assert _fav_buttons(controls.material.bottom_button_bar)
-    assert _fav_buttons(controls.material_desktop.bottom_button_bar)
+    for bar in (controls.material, controls.material_desktop):
+        assert _fav_buttons(bar.top_button_bar)
+        assert _camera_buttons(bar.top_button_bar)
+        assert not _fav_buttons(bar.bottom_button_bar)
+        assert not _camera_buttons(bar.bottom_button_bar)
 
 
 def test_fav_button_hidden_when_show_favorite_false():
@@ -44,8 +53,46 @@ def test_fav_button_hidden_when_show_favorite_false():
     player.show_favorite_button = False
     controls = build_player_controls(player)
     assert isinstance(controls, fv.AdaptiveVideoControls)
-    assert not _fav_buttons(controls.material.bottom_button_bar)
-    assert not _fav_buttons(controls.material_desktop.bottom_button_bar)
+    for bar in (controls.material, controls.material_desktop):
+        assert not _fav_buttons(bar.top_button_bar)
+        assert not _fav_buttons(bar.bottom_button_bar)
+        assert _camera_buttons(bar.top_button_bar)
+
+
+def test_title_is_bounded_and_ellipsized():
+    player = mock.MagicMock()
+    player.speed_text = mock.MagicMock()
+    player.show_favorite_button = True
+    player._title_slot_width = mock.Mock(return_value=123.0)
+    controls = build_player_controls(player)
+
+    assert player.title_text.max_lines == 1
+    assert player.title_text.overflow == ft.TextOverflow.ELLIPSIS
+    assert player.title_slot.width == 123.0
+    assert player.title_slot.clip_behavior == ft.ClipBehavior.HARD_EDGE
+    assert player.title_slot.content.controls[0] is player.title_text
+    assert player.title_slot in controls.material.top_button_bar
+    assert player.title_slot in controls.material_desktop.top_button_bar
+
+
+def test_bottom_bar_keeps_transport_and_fullscreen_buttons():
+    import flet_video as fv
+
+    player = mock.MagicMock()
+    player.speed_text = mock.MagicMock()
+    player.show_favorite_button = True
+    controls = build_player_controls(player)
+    for bar in (
+        controls.material.bottom_button_bar,
+        controls.material_desktop.bottom_button_bar,
+    ):
+        assert any(isinstance(c, fv.VideoFullscreenButton) for c in bar)
+        assert player.quality_btn in bar
+        assert player.audio_btn in bar
+        assert player.speed_container in bar
+        assert any(
+            getattr(c, "tooltip", None) == "Player & Snapshot Settings" for c in bar
+        )
 
 
 def test_desktop_controls_have_no_skip_buttons():
