@@ -541,7 +541,7 @@ class ImmersivePlayer(ft.Stack):
         Android 12+ enters PiP on swipe-home natively (setAutoEnterEnabled);
         Android 8–11 falls back to entering PiP when the lifecycle reports
         the app is actually leaving the screen."""
-        if not self.pip_available or self._pip_active:
+        if not self.pip_available or self._pip_active or self._is_closing:
             return
         self._pip_active = True
         from services import pip_service
@@ -1057,6 +1057,11 @@ class ImmersivePlayer(ft.Stack):
             ]
             self.video.update()
             await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
+            # The play lock is released before this await, so a replacement
+            # play can close this player while native play() is in flight.
+            # Never arm PiP/overlays/heartbeat after that close.
+            if self._is_closing:
+                return
             self._start_post_playback_ad()
             self._start_watchdog()
             try:
@@ -1069,6 +1074,8 @@ class ImmersivePlayer(ft.Stack):
                 # the overlay from here.
                 logger.debug("is_playing probe failed after start", exc_info=True)
                 playing = False
+            if self._is_closing:
+                return
             if playing:
                 logger.info("Stream playback started successfully for '%s'", self.title)
                 self._hide_overlay()
@@ -1086,7 +1093,8 @@ class ImmersivePlayer(ft.Stack):
                 _NATIVE_PLAY_TIMEOUT,
                 self.title,
             )
-            self._show_final_error()
+            if not self._is_closing:
+                self._show_final_error()
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
@@ -1413,11 +1421,14 @@ class ImmersivePlayer(ft.Stack):
             ]
             self.video.update()
             await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
+            if self._is_closing:
+                return
             self._start_watchdog()
             self._apply_source_subtitle()
         except Exception as ex:
             logger.error("Stream switch failed: %s", ex)
-            self._show_final_error("Switch failed. Stream may be offline.")
+            if not self._is_closing:
+                self._show_final_error("Switch failed. Stream may be offline.")
 
     async def apply_variant(self, index: int | None) -> None:
         """Pin a quality variant (None = Auto)."""
@@ -1605,7 +1616,10 @@ class ImmersivePlayer(ft.Stack):
                 await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
         except Exception as ex:
             logger.error("Manual retry playback failed: %s", ex)
-            self._show_final_error("Retry failed. Stream may be offline.")
+            if not self._is_closing:
+                self._show_final_error("Retry failed. Stream may be offline.")
+            return
+        if self._is_closing:
             return
         self._start_watchdog()
         self._arm_auto_pip()

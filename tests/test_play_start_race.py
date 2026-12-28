@@ -216,3 +216,48 @@ class TestNativeCallTimeouts:
 
         await asyncio.wait_for(player.start_playback(), timeout=1.0)
         assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_close_while_play_is_awaiting_does_not_rearm_pip_or_ui(self):
+        """The play lock is released before start_playback awaits native play();
+        a replacement player may close this one mid-await. The post-await path
+        must not re-arm PiP, show overlays or start the control heartbeat."""
+        from components.player import immersive_player as ip_mod
+
+        player = ip_mod.ImmersivePlayer(
+            resource="http://example.com/live.m3u8", title="Live"
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class ControlledVideo:
+            def __init__(self):
+                self.playlist = []
+                self.visible = True
+
+            def update(self):
+                pass
+
+            async def play(self):
+                started.set()
+                await release.wait()
+
+            async def is_playing(self):
+                return True
+
+        player.video = ControlledVideo()
+        player.control_url = "http://127.0.0.1:9999/control/token/"
+        calls = []
+        player._hide_overlay = lambda: calls.append("hide_overlay")
+        player._arm_auto_pip = lambda: calls.append("arm_pip")
+        player._refresh_pip_availability = lambda: calls.append("refresh_pip")
+        player._apply_source_subtitle = lambda: calls.append("apply_subtitle")
+        player._start_heartbeat = lambda: calls.append("heartbeat")
+
+        task = asyncio.create_task(player.start_playback())
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        player._is_closing = True
+        release.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+        assert calls == []
