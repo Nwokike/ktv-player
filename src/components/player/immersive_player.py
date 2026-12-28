@@ -403,7 +403,9 @@ class ImmersivePlayer(ft.Stack):
         # Auto-PiP is armed (True) only while video is actually playing.
         self._pip_active = False
         self._watchdog_task: asyncio.Task | None = None
-        self._controls_refresh_task: asyncio.Task | None = None
+        self._title_refresh_task: asyncio.Task | None = None
+        self._mount_refresh_task: asyncio.Task | None = None
+        self._page_resize_remover = None
         self._page_resize_previous = None
         self._page_resize_handler = None
 
@@ -671,12 +673,8 @@ class ImmersivePlayer(ft.Stack):
                 pass
         if self._subtitle_selection == "embedded" and self._embedded_subtitle_id:
             self._pending_embedded_subtitle_id = self._embedded_subtitle_id
-        self._apply_probed_stream_options(sync_video_control=False)
-        if self.safe_page is not None:
-            try:
-                register_fullscreen_toast(self.toast_chip, self.toast_text)
-            except Exception:
-                pass
+        self._apply_probed_stream_options()
+        self._register_active_toast()
         return new_video
 
     # --- Controls ---
@@ -696,68 +694,144 @@ class ImmersivePlayer(ft.Stack):
             # 32 horizontal bar margin + compact icon buttons + spacing.
             reserve = 32 + button_slots * 48 + 24
             return max(72.0, float(width) - reserve)
-        return 200.0
+        return 140.0
 
-    def _refresh_controls_in_place(self) -> None:
-        """Rebuild the Video.controls config without replacing the Video.
+    def _iter_control_variants(self) -> list:
+        variants = getattr(self, "_control_variants", None)
+        if isinstance(variants, list) and variants:
+            return variants
+        return []
 
-        Dynamic mutations of nested controls (quality/audio chips) inside
-        media_kit's controls bar do not repaint reliably on Android. A fresh
-        controls object + Video.update() reparses the bar while preserving the
-        same native player and playback state.
-        """
-        if self._is_closing or self.video is None:
+    def _active_control_variant(self):
+        """Pick the controls variant Flutter renders for this platform."""
+        variants = self._iter_control_variants()
+        if not variants:
+            return None
+        page = self.safe_page
+        platform = getattr(page, "platform", None)
+        desktop_platform = platform in (
+            ft.PagePlatform.MACOS,
+            ft.PagePlatform.WINDOWS,
+            ft.PagePlatform.LINUX,
+        )
+        for variant in variants:
+            if bool(variant.get("desktop")) == desktop_platform:
+                return variant
+        return variants[0]
+
+    def _register_active_toast(self) -> None:
+        variant = self._active_control_variant()
+        if variant is None:
             return
         try:
-            self.video.controls = self._build_controls()
-            self._apply_probed_stream_options(sync_video_control=False)
-            if self.safe_page is not None:
-                try:
-                    register_fullscreen_toast(self.toast_chip, self.toast_text)
-                except Exception:
-                    pass
-            self.video.update()
+            register_fullscreen_toast(
+                variant.get("toast_chip"), variant.get("toast_text")
+            )
         except Exception:
-            logger.debug("Controls refresh failed", exc_info=True)
-            self._safe_update()
+            pass
 
-    def _schedule_controls_refresh(self, delay: float = 0.12) -> None:
+    def _update_title_width(self) -> None:
+        """Patch bounded title-slot widths for the current viewport width."""
+        if self._is_closing:
+            return
+        width = self._title_slot_width()
+        for variant in self._iter_control_variants():
+            slot = variant.get("title_slot")
+            if slot is None:
+                continue
+            current = getattr(slot, "width", None)
+            if isinstance(current, (int, float)) and abs(float(current) - width) < 0.5:
+                continue
+            slot.width = width
+            try:
+                slot.update()
+            except Exception:
+                pass
+
+    def _schedule_mount_refresh(self, delay: float = 0.12) -> None:
+        """Defer post-mount patches until the client applies the initial patch.
+
+        ``Session.get_page_patch`` calls ``did_mount`` before the register
+        response is queued. Patching controls synchronously here would put
+        PATCH_CONTROL frames ahead of REGISTER_CLIENT and drop them on the
+        client (empty controlsIndex), leaving stale widths/flags.
+        """
+        if self._is_closing:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._mount_refresh_task is not None and not self._mount_refresh_task.done():
+            self._mount_refresh_task.cancel()
+
+        async def _refresh():
+            try:
+                await asyncio.sleep(delay)
+                if self._is_closing:
+                    return
+                self._update_title_width()
+                self._refresh_pip_availability()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Mount refresh failed", exc_info=True)
+
+        self._mount_refresh_task = loop.create_task(_refresh())
+
+    def _schedule_title_width_refresh(self, delay: float = 0.12) -> None:
         if self._is_closing or self.video is None:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        if (
-            self._controls_refresh_task is not None
-            and not self._controls_refresh_task.done()
-        ):
-            self._controls_refresh_task.cancel()
+        if self._title_refresh_task is not None and not self._title_refresh_task.done():
+            self._title_refresh_task.cancel()
 
         async def _refresh():
             try:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 if not self._is_closing and self.video is not None:
-                    self._refresh_controls_in_place()
+                    self._update_title_width()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.debug("Scheduled controls refresh failed", exc_info=True)
+                logger.debug("Title width refresh failed", exc_info=True)
 
-        self._controls_refresh_task = loop.create_task(_refresh())
+        self._title_refresh_task = loop.create_task(_refresh())
 
     def _install_page_resize_hook(self) -> None:
         page = self.safe_page
         if page is None or self._page_resize_handler is not None:
             return
+
+        # Prefer Flet's multi-listener hook (same mechanism as
+        # use_page_size): it cleans up by identity and never chains/retains
+        # previous player handlers across re-opens.
+        add_listener = getattr(page, "_add_resize_listener", None)
+        if callable(add_listener):
+
+            def _on_resize(size):
+                self._schedule_title_width_refresh()
+
+            try:
+                remover = add_listener(_on_resize)
+            except Exception:
+                remover = None
+            if callable(remover):
+                self._page_resize_remover = remover
+                self._page_resize_handler = _on_resize
+                return
+
         try:
             previous = getattr(page, "on_resize", None)
         except Exception:
             previous = None
 
         def _on_page_resize(e):
-            self._schedule_controls_refresh()
+            self._schedule_title_width_refresh()
             if previous is not None:
                 try:
                     result = previous(e)
@@ -776,42 +850,54 @@ class ImmersivePlayer(ft.Stack):
             self._page_resize_handler = None
 
     def _remove_page_resize_hook(self) -> None:
-        page = self.safe_page
-        if page is not None and self._page_resize_handler is not None:
+        remover = self._page_resize_remover
+        if remover is not None:
             try:
-                if getattr(page, "on_resize", None) is self._page_resize_handler:
-                    page.on_resize = self._page_resize_previous
+                remover()
             except Exception:
                 pass
+        elif self._page_resize_handler is not None:
+            page = self.safe_page
+            if page is not None:
+                try:
+                    if getattr(page, "on_resize", None) is self._page_resize_handler:
+                        page.on_resize = self._page_resize_previous
+                except Exception:
+                    pass
+        self._page_resize_remover = None
         self._page_resize_previous = None
         self._page_resize_handler = None
 
     def _refresh_pip_availability(self) -> None:
-        """Recompute PiP support after the Activity bridge is available.
-
-        __init__ runs before Flet's Android activity reference is ready, so a
-        phone that supports PiP could hide the button for the whole session.
-        Rebuilding the bar only when the answer changed keeps it stable.
-        """
+        """Recompute PiP support after the Activity bridge is available."""
         try:
             from services.pip_service import is_pip_supported
 
             available = is_pip_supported()
-            if available != self.pip_available and self.video is not None:
+            if available != self.pip_available:
                 self.pip_available = available
-                self._refresh_controls_in_place()
+                for variant in self._iter_control_variants():
+                    btn = variant.get("pip_btn")
+                    slot = variant.get("pip_slot")
+                    if btn is None or slot is None:
+                        continue
+                    btn.disabled = not available
+                    desired = btn if available else None
+                    if slot.content is desired:
+                        self._safe_update_control(btn)
+                    else:
+                        slot.content = desired
+                        self._safe_update_control(slot)
         except Exception:
             logger.debug("PiP availability refresh failed", exc_info=True)
 
     def did_mount(self):
         super().did_mount()
-        # The toast chip was created by build_player_controls() in __init__
-        register_fullscreen_toast(self.toast_chip, self.toast_text)
+        self._register_active_toast()
         self._install_page_resize_hook()
-        self._refresh_pip_availability()
-        # Initial controls were built before the page width was known; refresh
-        # once mounted so the bounded title uses the real viewport width.
-        self._schedule_controls_refresh(delay=0.0)
+        # Controls are built before mount and the register response has not
+        # been queued yet; defer width/PiP patches until the client is ready.
+        self._schedule_mount_refresh()
 
     def will_unmount(self):
         super().will_unmount()
@@ -819,12 +905,12 @@ class ImmersivePlayer(ft.Stack):
         self._cancel_watchdog()
         self._disable_auto_pip()
         self._remove_page_resize_hook()
-        if (
-            self._controls_refresh_task is not None
-            and not self._controls_refresh_task.done()
-        ):
-            self._controls_refresh_task.cancel()
-        self._controls_refresh_task = None
+        if self._title_refresh_task is not None and not self._title_refresh_task.done():
+            self._title_refresh_task.cancel()
+        self._title_refresh_task = None
+        if self._mount_refresh_task is not None and not self._mount_refresh_task.done():
+            self._mount_refresh_task.cancel()
+        self._mount_refresh_task = None
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
@@ -951,18 +1037,18 @@ class ImmersivePlayer(ft.Stack):
             logger.debug("Entering PiP failed: %s", ex)
 
     async def _on_enter_fullscreen(self, e):
-        """Track fullscreen and refresh controls layout for the new size."""
+        """Track fullscreen and reflow the title for the new size."""
         if self._is_stale_video_event(e):
             return
         set_fullscreen_toast_active(True)
-        self._schedule_controls_refresh()
+        self._schedule_title_width_refresh()
 
     async def _on_exit_fullscreen(self, e):
-        """Track exiting fullscreen and refresh controls layout."""
+        """Track exiting fullscreen and reflow the title for the new size."""
         if self._is_stale_video_event(e):
             return
         set_fullscreen_toast_active(False)
-        self._schedule_controls_refresh()
+        self._schedule_title_width_refresh()
 
     def _build_controls(self) -> fv.AdaptiveVideoControls:
         from components.player.controls import build_player_controls
@@ -1971,12 +2057,16 @@ class ImmersivePlayer(ft.Stack):
             "Default audio" if name is None else "Switching audio..."
         )
 
-    def _refresh_quality_label(self) -> None:
-        """Sync the quality button with the current HLS pin or native track."""
-        text = getattr(self, "quality_text", None)
-        btn = getattr(self, "quality_btn", None)
-        if not text or not btn:
+    @staticmethod
+    def _safe_update_control(control) -> None:
+        if control is None:
             return
+        try:
+            control.update()
+        except Exception:
+            pass
+
+    def _quality_label_text(self) -> str:
         if self._current_variant is not None:
             current = next(
                 (
@@ -1986,51 +2076,55 @@ class ImmersivePlayer(ft.Stack):
                 ),
                 None,
             )
-            text.value = (
+            return (
                 _short_variant_label(current)
                 if current
                 else compact_label(f"V{self._current_variant + 1}", 7)
             )
-        else:
-            selected_video = next(
-                (t for t in self._native_video_tracks if getattr(t, "selected", False)),
-                None,
-            )
-            text.value = (
-                self._video_track_label(selected_video) if selected_video else "Auto"
-            )
-        try:
-            btn.update()
-        except Exception:
-            pass
+        selected_video = next(
+            (t for t in self._native_video_tracks if getattr(t, "selected", False)),
+            None,
+        )
+        return self._video_track_label(selected_video) if selected_video else "Auto"
+
+    def _audio_label_text(self) -> str:
+        if self._current_audio is not None:
+            return compact_label(self._current_audio, 14)
+        selected = next(
+            (t for t in self._native_audio_tracks if getattr(t, "selected", False)),
+            None,
+        )
+        return self._short_track_label(selected) if selected else "Default"
+
+    def _refresh_quality_label(self) -> None:
+        """Sync all quality chip variants with the current pin/native track."""
+        label = self._quality_label_text()
+        for variant in self._iter_control_variants():
+            text = variant.get("quality_text")
+            btn = variant.get("quality_btn")
+            if text is not None and text.value != label:
+                text.value = label
+                self._safe_update_control(text)
+            self._safe_update_control(btn)
 
     def _refresh_audio_label(self) -> None:
-        """Sync the audio button with HLS pinning or selected native track."""
-        text = getattr(self, "audio_text", None)
-        btn = getattr(self, "audio_btn", None)
-        if not text or not btn:
-            return
-        if self._current_audio is not None:
-            text.value = compact_label(self._current_audio, 14)
-        else:
-            selected = next(
-                (t for t in self._native_audio_tracks if getattr(t, "selected", False)),
-                None,
-            )
-            text.value = self._short_track_label(selected) if selected else "Default"
-        try:
-            btn.update()
-        except Exception:
-            pass
+        """Sync all audio chip variants with HLS pinning/native selection."""
+        label = self._audio_label_text()
+        for variant in self._iter_control_variants():
+            text = variant.get("audio_text")
+            btn = variant.get("audio_btn")
+            if text is not None and text.value != label:
+                text.value = label
+                self._safe_update_control(text)
+            self._safe_update_control(btn)
 
-    def _apply_probed_stream_options(self, *, sync_video_control: bool = True) -> None:
+    def _apply_probed_stream_options(self) -> None:
         """Reveal quality/audio chips from probed HLS/native tracks.
 
-        ``sync_video_control`` rebuilds the media_kit controls bar in place
-        (same Video/native player) when chip visibility or labels change. This
-        is required on Android: mutating nested controls inside the existing
-        bar alone does not repaint. Call with False while a fresh Video
-        control is being assembled (its controls already get populated).
+        Updates every control variant directly. Do NOT replace
+        ``Video.controls``: media_kit's theme inherited-widget comparison is
+        inverted and retentive const controls keep rendering the old tree,
+        while replaced Python controls drop out of Flet's weak session index.
         """
         variants = self._variants_cache or []
         tracks = self._audio_tracks_cache or []
@@ -2040,52 +2134,39 @@ class ImmersivePlayer(ft.Stack):
         # One external audio rendition plus the manifest default is already
         # a choice; native audio needs at least two tracks.
         has_audio = bool(tracks) or len(self._native_audio_tracks) >= 2
-        changed = False
-        q_btn = getattr(self, "quality_btn", None)
-        q_row = getattr(self, "quality_row", None)
-        if q_btn is not None and q_row is not None:
-            was_visible = q_btn.content is not None
-            if has_quality:
-                q_btn.content = q_row
-                q_btn.padding = ft.Padding(6, 3, 6, 3)
-                old_label = getattr(getattr(self, "quality_text", None), "value", None)
-                self._refresh_quality_label()
-                new_label = getattr(getattr(self, "quality_text", None), "value", None)
-                if not was_visible or new_label != old_label:
-                    changed = True
-            elif was_visible:
-                q_btn.content = None
-                q_btn.padding = 0
-                changed = True
-                try:
-                    q_btn.update()
-                except Exception:
-                    pass
-        a_btn = getattr(self, "audio_btn", None)
-        a_row = getattr(self, "audio_row", None)
-        if a_btn is not None and a_row is not None:
-            was_visible = a_btn.content is not None
-            if has_audio:
-                a_btn.content = a_row
-                a_btn.padding = ft.Padding(6, 3, 6, 3)
-                old_label = getattr(getattr(self, "audio_text", None), "value", None)
-                self._refresh_audio_label()
-                new_label = getattr(getattr(self, "audio_text", None), "value", None)
-                if not was_visible or new_label != old_label:
-                    changed = True
-            elif was_visible:
-                a_btn.content = None
-                a_btn.padding = 0
-                changed = True
-                try:
-                    a_btn.update()
-                except Exception:
-                    pass
-        if changed:
-            if sync_video_control and not self._is_closing and self.video is not None:
-                self._refresh_controls_in_place()
-            else:
-                self._safe_update()
+        q_label = self._quality_label_text()
+        a_label = self._audio_label_text()
+        for variant in self._iter_control_variants():
+            q_btn = variant.get("quality_btn")
+            q_row = variant.get("quality_row")
+            if q_btn is not None and q_row is not None:
+                was_visible = q_btn.content is not None
+                q_btn.content = q_row if has_quality else None
+                q_btn.padding = ft.Padding(6, 3, 6, 3) if has_quality else 0
+                q_text = variant.get("quality_text")
+                label_changed = q_text is not None and q_text.value != q_label
+                if q_text is not None:
+                    q_text.value = q_label
+                if was_visible != has_quality:
+                    self._safe_update_control(q_btn)
+                elif has_quality and label_changed:
+                    self._safe_update_control(q_text)
+                    self._safe_update_control(q_btn)
+            a_btn = variant.get("audio_btn")
+            a_row = variant.get("audio_row")
+            if a_btn is not None and a_row is not None:
+                was_visible = a_btn.content is not None
+                a_btn.content = a_row if has_audio else None
+                a_btn.padding = ft.Padding(6, 3, 6, 3) if has_audio else 0
+                a_text = variant.get("audio_text")
+                label_changed = a_text is not None and a_text.value != a_label
+                if a_text is not None:
+                    a_text.value = a_label
+                if was_visible != has_audio:
+                    self._safe_update_control(a_btn)
+                elif has_audio and label_changed:
+                    self._safe_update_control(a_text)
+                    self._safe_update_control(a_btn)
 
     async def _refresh_native_tracks(self) -> None:
         """Query native tracks/outputs once (events may be missed on some builds)."""
@@ -2164,13 +2245,13 @@ class ImmersivePlayer(ft.Stack):
         self._pending_seek = None
         self._last_duration = 0.0
         self.speed_available = False
-        speed_container = getattr(self, "speed_container", None)
-        if speed_container is not None:
-            try:
+        for variant in self._iter_control_variants():
+            speed_container = variant.get("speed_container")
+            if speed_container is not None:
                 speed_container.visible = False
-                speed_container.update()
-            except Exception:
-                pass
+                speed_container.content = None
+                speed_container.padding = 0
+                self._safe_update_control(speed_container)
 
     async def _detect_live_stream(self) -> None:
         """Classify an unknown HLS source as live from its manifest."""

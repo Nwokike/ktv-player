@@ -35,13 +35,25 @@ async def cycle_speed(player_inst):
     player_inst._speed_idx = (player_inst._speed_idx + 1) % len(player_inst._speeds)
     rate = player_inst._speeds[player_inst._speed_idx]
     player_inst.video.playback_rate = rate
-    player_inst.speed_text.value = f"{rate}x"
+    texts = []
+    variants = getattr(player_inst, "_control_variants", None)
+    if isinstance(variants, (list, tuple)):
+        for variant in variants:
+            text = variant.get("speed_text")
+            if text is not None:
+                texts.append(text)
+    if not texts and hasattr(player_inst, "speed_text"):
+        texts.append(player_inst.speed_text)
     try:
         player_inst.video.update()
-        if hasattr(player_inst.speed_text, "update"):
-            player_inst.speed_text.update()
     except Exception as ex:
         logger.warning("Failed to update speed UI: %s", ex)
+    for text in texts:
+        text.value = f"{rate}x"
+        try:
+            text.update()
+        except Exception:
+            pass
 
 
 async def pick_subtitles(player_inst):

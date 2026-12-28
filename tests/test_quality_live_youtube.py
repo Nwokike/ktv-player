@@ -46,15 +46,13 @@ def test_quality_and_audio_chips_open_player_settings_before_speed():
     player.speed_text = mock.MagicMock()
     player.speed_available = True
     player.show_favorite_button = False
-    controls = build_player_controls(player)
+    build_player_controls(player)
 
-    for bar in (
-        controls.material.bottom_button_bar,
-        controls.material_desktop.bottom_button_bar,
-    ):
-        quality_i = _control_index(bar, player.quality_btn)
-        audio_i = _control_index(bar, player.audio_btn)
-        speed_i = _control_index(bar, player.speed_container)
+    for variant in player._control_variants:
+        bar = variant["bar"].bottom_button_bar
+        quality_i = _control_index(bar, variant["quality_btn"])
+        audio_i = _control_index(bar, variant["audio_btn"])
+        speed_i = _control_index(bar, variant["speed_container"])
         assert quality_i < speed_i
         assert audio_i < speed_i
 
@@ -66,11 +64,12 @@ def test_quality_and_audio_chips_open_player_settings_before_speed():
 
 
 def test_extra_quality_modal_is_gone():
+    from components.player import controls as controls_module
     from components.player import handlers, immersive_player
 
     assert not hasattr(handlers, "open_quality_picker")
     assert not hasattr(immersive_player.ImmersivePlayer, "_open_quality_picker")
-    assert "_open_player_settings" in inspect.getsource(build_player_controls)
+    assert "_open_player_settings" in inspect.getsource(controls_module)
 
 
 def test_chip_labels_are_sanitized_and_compact():

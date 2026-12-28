@@ -117,6 +117,18 @@ class TestPlaybackGating:
 
 
 class TestQualityProbeAndLiveDetection:
+    @staticmethod
+    def _track_control_updates(p):
+        updates = {}
+        for variant in p._control_variants:
+            prefix = "desktop-" if variant["desktop"] else "mobile-"
+            for name in ("quality_btn", "quality_text", "audio_btn", "audio_text"):
+                control = variant.get(name)
+                if control is not None:
+                    control.update = mock.Mock()
+                    updates[prefix + name] = control
+        return updates
+
     @pytest.mark.asyncio
     async def test_probe_retries_once_then_repaints_quality_chip(self):
         p = _player(resource="/storage/emulated/0/Movies/clip.mp4")
@@ -133,7 +145,7 @@ class TestQualityProbeAndLiveDetection:
                 ]
 
         p._refresh_native_tracks = native_refresh
-        p._safe_update = mock.Mock()
+        updates = self._track_control_updates(p)
         with mock.patch(
             "components.player.immersive_player.asyncio.sleep", new=mock.AsyncMock()
         ):
@@ -141,8 +153,13 @@ class TestQualityProbeAndLiveDetection:
 
         assert calls == 2
         assert p._native_video_tracks
-        assert p.quality_btn.content is p.quality_row
-        p._safe_update.assert_called()
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is variant["quality_row"]
+            btn = variant["quality_btn"]
+            assert btn.update.called
+            assert variant["quality_text"].value == "1080p"
+        assert updates["mobile-quality_btn"].update.called
+        assert updates["desktop-quality_btn"].update.called
         p.hls_proxy.detect_live.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -170,15 +187,16 @@ class TestQualityProbeAndLiveDetection:
             await p._probe_stream_options()
         assert p.list_variants.await_count == 2
         assert p._variants_cache
-        assert p.quality_btn.content is p.quality_row
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is variant["quality_row"]
 
-    def test_option_discovery_rebuilds_controls_without_replacing_video(self):
+    def test_option_discovery_updates_all_chips_without_replacing_video(self):
         p = _player(resource="https://cdn.example/live/master.m3u8")
         p._mock_page = SimpleNamespace(width=800, on_resize=None)
         p.video.update = mock.Mock()
-        p.video.controls = p.video.controls  # keep current real controls
         old_video = p.video
         old_controls = old_video.controls
+        updates = self._track_control_updates(p)
         p._variants_cache = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
 
         with mock.patch.object(
@@ -189,20 +207,37 @@ class TestQualityProbeAndLiveDetection:
             p._apply_probed_stream_options()
 
         assert p.video is old_video
-        assert p.video.controls is not old_controls
-        assert p.quality_btn.content is p.quality_row
-        p.video.update.assert_called_once()
+        assert p.video.controls is old_controls
+        p.video.update.assert_not_called()
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is variant["quality_row"]
+            assert variant["quality_btn"].update.call_count == 1
+            assert variant["quality_text"].value == "Auto"
 
-        # An unchanged second apply must not rebuild the bar again.
-        refreshed_controls = p.video.controls
+        for control in updates.values():
+            control.update.reset_mock()
+
+        p._current_variant = 0
         p._apply_probed_stream_options()
-        assert p.video.controls is refreshed_controls
-        assert p.video.update.call_count == 1
+        for variant in p._control_variants:
+            assert variant["quality_text"].value == "720p"
+            assert variant["quality_text"].update.call_count == 1
+            assert variant["quality_btn"].update.call_count == 1
+        p.video.update.assert_not_called()
+
+        # An unchanged re-apply must not emit another patch.
+        for control in updates.values():
+            control.update.reset_mock()
+        p._apply_probed_stream_options()
+        for control in updates.values():
+            control.update.assert_not_called()
 
     def test_media_tracks_change_reveals_audio_chip_without_replacing_video(self):
         p = _player(resource="/storage/emulated/0/Movies/clip.mp4")
         p.video.update = mock.Mock()
         old_video = p.video
+        old_controls = old_video.controls
+        self._track_control_updates(p)
         event = SimpleNamespace(
             control=p.video,
             audio=[
@@ -220,8 +255,42 @@ class TestQualityProbeAndLiveDetection:
             p._on_media_tracks_change(event)
 
         assert p.video is old_video
-        assert p.audio_btn.content is p.audio_row
-        p.video.update.assert_called_once()
+        assert p.video.controls is old_controls
+        p.video.update.assert_not_called()
+        for variant in p._control_variants:
+            assert variant["audio_btn"].content is variant["audio_row"]
+            assert variant["audio_btn"].update.call_count == 1
+            assert variant["audio_text"].value == "English"
+
+    def test_pip_availability_reveals_button_in_place(self):
+        p = _player()
+        p.video.update = mock.Mock()
+        old_controls = p.video.controls
+        mobile = p._control_variants[0]
+        mobile["pip_slot"].update = mock.Mock()
+        mobile["pip_btn"].update = mock.Mock()
+        assert mobile["pip_slot"].content is None
+        assert mobile["pip_btn"].disabled is True
+
+        with mock.patch("services.pip_service.is_pip_supported", return_value=True):
+            p._refresh_pip_availability()
+
+        assert p.pip_available is True
+        assert mobile["pip_slot"].content is mobile["pip_btn"]
+        assert mobile["pip_btn"].disabled is False
+        mobile["pip_slot"].update.assert_called_once()
+        assert p.video.controls is old_controls
+        p.video.update.assert_not_called()
+
+        mobile["pip_slot"].update.reset_mock()
+        with mock.patch("services.pip_service.is_pip_supported", return_value=False):
+            p._refresh_pip_availability()
+        assert p.pip_available is False
+        assert mobile["pip_slot"].content is None
+        assert mobile["pip_btn"].disabled is True
+        mobile["pip_slot"].update.assert_called_once()
+        assert p.video.controls is old_controls
+        p.video.update.assert_not_called()
 
 
 class TestControlRefreshAndTitleLayout:
@@ -239,39 +308,110 @@ class TestControlRefreshAndTitleLayout:
         without_fav = p._title_slot_width()
         assert without_fav > landscape
 
-    def test_page_resize_hook_chains_and_restores_previous_handler(self):
+    def test_update_title_width_patches_variants_without_rebuilding(self):
+        p = _player()
+        p._mock_page = SimpleNamespace(width=800)
+        p.video.update = mock.Mock()
+        old_controls = p.video.controls
+        for variant in p._control_variants:
+            variant["title_slot"].update = mock.Mock()
+
+        p._update_title_width()
+
+        expected = p._title_slot_width()
+        assert expected == 600.0
+        for variant in p._control_variants:
+            assert variant["title_slot"].width == expected
+            variant["title_slot"].update.assert_called_once()
+        assert p.video.controls is old_controls
+        p.video.update.assert_not_called()
+
+    def test_page_resize_uses_listener_and_removes_cleanly(self):
+        p = _player()
+        listeners = []
+
+        def add_listener(listener):
+            listeners.append(listener)
+
+            def remover():
+                if listener in listeners:
+                    listeners.remove(listener)
+
+            return remover
+
+        page = SimpleNamespace(width=360, _add_resize_listener=add_listener)
+        p._mock_page = page
+        p._schedule_title_width_refresh = mock.Mock()
+
+        p._install_page_resize_hook()
+        assert len(listeners) == 1
+        listeners[0](SimpleNamespace(width=800, height=400))
+        p._schedule_title_width_refresh.assert_called_once()
+
+        p._remove_page_resize_hook()
+        assert listeners == []
+        assert p._page_resize_handler is None
+        assert p._page_resize_remover is None
+
+    def test_page_resize_fallback_chains_and_restores_previous_handler(self):
         p = _player()
         calls = []
         previous = mock.Mock(side_effect=lambda e: calls.append(e))
         page = SimpleNamespace(width=360, on_resize=previous)
         p._mock_page = page
-        p._schedule_controls_refresh = mock.Mock()
+        p._schedule_title_width_refresh = mock.Mock()
 
         p._install_page_resize_hook()
         assert page.on_resize is not previous
         event = SimpleNamespace(width=800, height=400)
         page.on_resize(event)
-        p._schedule_controls_refresh.assert_called_once()
+        p._schedule_title_width_refresh.assert_called_once()
         assert calls == [event]
 
         p._remove_page_resize_hook()
         assert page.on_resize is previous
 
     @pytest.mark.asyncio
-    async def test_fullscreen_transitions_schedule_controls_refresh(self):
+    async def test_fullscreen_transitions_schedule_title_refresh(self):
         p = _player()
-        p._schedule_controls_refresh = mock.Mock()
+        p._schedule_title_width_refresh = mock.Mock()
         await p._on_enter_fullscreen(None)
         await p._on_exit_fullscreen(None)
-        assert p._schedule_controls_refresh.call_count == 2
+        assert p._schedule_title_width_refresh.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_scheduled_controls_refresh_runs_in_place(self):
+    async def test_scheduled_title_refresh_runs_update(self):
         p = _player()
-        p._refresh_controls_in_place = mock.Mock()
-        p._schedule_controls_refresh(delay=0)
+        p._update_title_width = mock.Mock()
+        p._schedule_title_width_refresh(delay=0)
         await asyncio.sleep(0.01)
-        p._refresh_controls_in_place.assert_called_once()
+        p._update_title_width.assert_called_once()
+
+    def test_did_mount_defers_refresh_until_after_register_response(self):
+        p = _player()
+        p._register_active_toast = mock.Mock()
+        p._install_page_resize_hook = mock.Mock()
+        p._schedule_mount_refresh = mock.Mock()
+        p._update_title_width = mock.Mock()
+        p._refresh_pip_availability = mock.Mock()
+
+        p.did_mount()
+
+        p._register_active_toast.assert_called_once()
+        p._install_page_resize_hook.assert_called_once()
+        p._schedule_mount_refresh.assert_called_once()
+        p._update_title_width.assert_not_called()
+        p._refresh_pip_availability.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_scheduled_mount_refresh_updates_title_and_pip(self):
+        p = _player()
+        p._update_title_width = mock.Mock()
+        p._refresh_pip_availability = mock.Mock()
+        p._schedule_mount_refresh(delay=0)
+        await asyncio.sleep(0.01)
+        p._update_title_width.assert_called_once()
+        p._refresh_pip_availability.assert_called_once()
 
 
 def _native_slot_specs(module):
