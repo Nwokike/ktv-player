@@ -20,10 +20,17 @@ def get_device_summary() -> str:
         from jnius import autoclass
 
         Build = autoclass("android.os.Build")
+        try:
+            Version = autoclass("android.os.Build$VERSION")
+            release = Version.RELEASE
+            sdk_int = Version.SDK_INT
+        except Exception:
+            release = Build.VERSION.RELEASE
+            sdk_int = Build.VERSION.SDK_INT
         lines.insert(
             0,
             f"Device: {Build.MANUFACTURER} {Build.MODEL} — "
-            f"Android {Build.VERSION.RELEASE} (SDK {Build.VERSION.SDK_INT})",
+            f"Android {release} (SDK {sdk_int})",
         )
     except Exception:
         logger.debug("Android device info unavailable (not Android/JVM)", exc_info=True)

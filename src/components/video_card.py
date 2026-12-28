@@ -5,8 +5,8 @@ full-bleed media (or a designed typographic fallback), a bottom scrim with
 title/metadata, a centered play glyph, and a top-right overflow menu that is
 a Stack sibling of the play button (never nested inside it, so the menu
 stays tappable and reachable by D-pad). Portrait and landscape frames follow
-the video's real shape; mismatched thumbnails use the frosted-fill panel so
-the image is shown, never cut in half.
+the video's real shape; thumbnails always cover the full card so mismatched
+proportions never leave an inset/blurred panel.
 """
 
 import os
@@ -26,9 +26,6 @@ PORTRAIT = "portrait"
 
 CARD_ASPECT_LANDSCAPE = 1.67
 CARD_ASPECT_PORTRAIT = 0.67
-FILL_TOLERANCE = 0.25
-FROSTED_BLUR = 18
-FROSTED_SCRIM_OPACITY = 0.45
 
 _ratio_cache: dict[tuple[str, float], float | None] = {}
 
@@ -61,7 +58,7 @@ def _monogram(name: str) -> str:
 
 
 def _sniff_dimensions(buf: bytes) -> tuple[int, int] | None:
-    """(width, height) from a JPEG/PNG/WebP/GIF header; None if unreadable."""
+    """(width, height) from a JPEG/PNG header; None if unreadable."""
     if len(buf) >= 24 and buf[:8] == b"\x89PNG\r\n\x1a\n":
         return int.from_bytes(buf[16:20], "big"), int.from_bytes(buf[20:24], "big")
     if len(buf) >= 4 and buf[:2] == b"\xff\xd8":
@@ -102,18 +99,7 @@ def _sniff_dimensions(buf: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _video_ratio(video: LocalVideo) -> float | None:
-    """Aspect ratio from MediaStore metadata, else sniffed from the thumbnail."""
-    try:
-        width = int(getattr(video, "width", 0) or 0)
-        height = int(getattr(video, "height", 0) or 0)
-        if width > 0 and height > 0:
-            return width / height
-    except (TypeError, ValueError):
-        pass
-    thumb = getattr(video, "thumbnail", "") or ""
-    if not thumb:
-        return None
+def _thumbnail_ratio(thumb: str) -> float | None:
     try:
         mtime = os.path.getmtime(thumb)
     except OSError:
@@ -131,6 +117,28 @@ def _video_ratio(video: LocalVideo) -> float | None:
         ratio = None
     _ratio_cache[key] = ratio
     return ratio
+
+
+def _video_ratio(video: LocalVideo) -> float | None:
+    """Aspect ratio from the actual thumbnail first, then MediaStore metadata.
+
+    Phone videos often report unrotated width/height (e.g. 1920x1080) while
+    the extracted frame is rotated portrait; the thumbnail is the visual
+    authority when present.
+    """
+    thumb = getattr(video, "thumbnail", "") or ""
+    if thumb:
+        ratio = _thumbnail_ratio(thumb)
+        if ratio is not None:
+            return ratio
+    try:
+        width = int(getattr(video, "width", 0) or 0)
+        height = int(getattr(video, "height", 0) or 0)
+        if width > 0 and height > 0:
+            return width / height
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def folder_grid_mode(videos: list[LocalVideo]) -> str:
@@ -244,46 +252,15 @@ def _fallback_cover(video: LocalVideo, mode: str) -> Control:
 
 
 def _media(video: LocalVideo, mode: str) -> Control:
-    """Full-bleed thumbnail, frosted mismatch fill, or designed fallback."""
+    """Full-bleed thumbnail (always COVER) or the designed fallback."""
     fallback = _fallback_cover(video, mode)
     if not video.thumbnail:
         return fallback
-    ratio = _video_ratio(video)
-    cell = _aspect_for(mode)
-    fills = ratio is None or abs(ratio - cell) / cell <= FILL_TOLERANCE
-    if fills:
-        return ft.Image(
-            src=video.thumbnail,
-            fit=ft.BoxFit.COVER,
-            expand=True,
-            error_content=fallback,
-        )
-    return ft.Stack(
-        controls=[
-            ft.Image(
-                src=video.thumbnail,
-                fit=ft.BoxFit.COVER,
-                expand=True,
-                error_content=fallback,
-            ),
-            ft.Container(blur=FROSTED_BLUR, expand=True),
-            ft.Container(
-                bgcolor=ft.Colors.with_opacity(FROSTED_SCRIM_OPACITY, ft.Colors.BLACK),
-                expand=True,
-            ),
-            ft.Container(
-                content=ft.Image(
-                    src=video.thumbnail,
-                    fit=ft.BoxFit.CONTAIN,
-                    expand=True,
-                    error_content=fallback,
-                ),
-                alignment=ft.Alignment.CENTER,
-                padding=12,
-                expand=True,
-            ),
-        ],
+    return ft.Image(
+        src=video.thumbnail,
+        fit=ft.BoxFit.COVER,
         expand=True,
+        error_content=fallback,
     )
 
 
@@ -294,6 +271,9 @@ def _facts(video: LocalVideo) -> str:
     width = int(getattr(video, "width", 0) or 0)
     height = int(getattr(video, "height", 0) or 0)
     if width > 0 and height > 0:
+        ratio = _video_ratio(video)
+        if ratio is not None and (width >= height) != (ratio >= 1.0):
+            width, height = height, width
         parts.append(f"{width}x{height}")
     if video.size:
         parts.append(_format_size(video.size))

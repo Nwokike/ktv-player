@@ -1009,7 +1009,7 @@ def SettingsScreen() -> Control:
 
     controls: list[Control] = [
         appearance,
-        NativeAdSlot(slot_key="settings-top", variant="small"),
+        NativeAdSlot(slot_key="settings-top", variant="medium"),
         localization,
         data_mgmt,
         terminal,
@@ -1022,6 +1022,7 @@ def SettingsScreen() -> Control:
     # reach, ads stay on. See core/channel.py.
     if CHANNEL != "play":
         controls.append(premium)
+    controls.append(NativeAdSlot(slot_key="settings-about", variant="medium"))
     controls.append(about)
     ad_service = getattr(page_obj, "ad_service", None)
     if ad_service is not None and getattr(

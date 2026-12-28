@@ -316,8 +316,18 @@ def scan_android_mediastore() -> list[LocalVideo]:
             "width",
             "height",
         ]
-
-        cursor = content_resolver.query(EXTERNAL_URI, projection, None, None, None)
+        try:
+            cursor = content_resolver.query(
+                EXTERNAL_URI,
+                [*projection, "orientation"],
+                None,
+                None,
+                None,
+            )
+            orientation_idx = cursor.getColumnIndex("orientation") if cursor else -1
+        except Exception:
+            cursor = content_resolver.query(EXTERNAL_URI, projection, None, None, None)
+            orientation_idx = -1
         if cursor is not None:
             try:
                 while cursor.moveToNext():
@@ -331,6 +341,14 @@ def scan_android_mediastore() -> list[LocalVideo]:
                         height = int(cursor.getInt(6))
                     except Exception:
                         width = height = 0
+                    orientation = 0
+                    if orientation_idx >= 0:
+                        try:
+                            orientation = int(cursor.getInt(orientation_idx)) % 360
+                        except Exception:
+                            orientation = 0
+                    if orientation in (90, 270):
+                        width, height = height, width
                     if path and os.path.exists(path):
                         videos.append(
                             LocalVideo(

@@ -756,31 +756,21 @@ def handle_stream_complete(player_inst, e: ft.ControlEvent):
 
 
 async def reconnect_stream(player_inst):
-    """Attempt live stream reconnection."""
+    """Attempt live stream reconnection with a fresh Video control."""
     if player_inst._is_closing:
         return
 
     try:
-        if player_inst.video:
-            import asyncio
-
-            from flet_video import VideoMedia
-
-            from components.player.immersive_player import _NATIVE_PLAY_TIMEOUT
-
-            player_inst.video.playlist = [
-                VideoMedia(player_inst.resource, http_headers=player_inst.http_headers),
-            ]
-            player_inst.video.update()
-            await asyncio.wait_for(
-                player_inst.video.play(), timeout=_NATIVE_PLAY_TIMEOUT
-            )
-            if player_inst._is_closing:
-                return
-            player_inst._start_watchdog()
-            apply_subtitle = getattr(player_inst, "_apply_source_subtitle", None)
-            if callable(apply_subtitle):
-                apply_subtitle()
+        replace = getattr(player_inst, "_replace_video_control", None)
+        if not callable(replace):
+            return
+        new_video = replace(player_inst.resource, autoplay=True)
+        if new_video is None or player_inst._is_closing:
+            return
+        player_inst._start_watchdog()
+        safe_update = getattr(player_inst, "_safe_update", None)
+        if callable(safe_update):
+            safe_update()
     except Exception as ex:
         logger.debug("Failed to reconnect stream: %s", ex)
         if not player_inst._is_closing:

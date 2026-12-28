@@ -91,6 +91,7 @@ def LocalScreen() -> Control:
     controller = ft.use_context(ControllerMethodsCtx)
 
     folders, set_folders = ft.use_state([])
+    _thumbnails_version, set_thumbnails_version = ft.use_state(0)
     custom_paths, set_custom_paths = ft.use_state([])
     is_scanning, set_is_scanning = ft.use_state(True)
 
@@ -136,6 +137,12 @@ def LocalScreen() -> Control:
             filled = await prewarm_thumbnails(videos, context.page)
             if filled:
                 logger.info("Prepared %d video thumbnails", filled)
+                # Thumbnail dimensions are the visual authority for rotated
+                # camera clips; refresh so portrait/landscape folder modes
+                # and the new previews render. A list copy would compare
+                # equal to the old state (same mutated objects) and be
+                # ignored by use_state, so bump a revision instead.
+                set_thumbnails_version(lambda v: v + 1)
         except Exception:
             logger.debug("Thumbnail prewarm failed", exc_info=True)
 
@@ -427,7 +434,7 @@ def LocalScreen() -> Control:
             )
             # Insert a native card after the 5th folder (index 4)
             if idx == 4 and len(filtered_folders) > 5:
-                tiles.append(NativeAdSlot(slot_key="local-mid", variant="small"))
+                tiles.append(NativeAdSlot(slot_key="local-mid", variant="medium"))
 
         footer_hint = ft.Container(
             content=ft.Text(
@@ -440,7 +447,7 @@ def LocalScreen() -> Control:
             alignment=ft.Alignment.CENTER,
         )
 
-        tiles.append(NativeAdSlot(slot_key="local-bottom", variant="small"))
+        tiles.append(NativeAdSlot(slot_key="local-bottom", variant="medium"))
         tiles.append(footer_hint)
 
         body = ft.Column(

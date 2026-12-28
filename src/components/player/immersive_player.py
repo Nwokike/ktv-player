@@ -28,13 +28,6 @@ logger = logging.getLogger(__name__)
 # mpv's network-timeout (10s) usually errors out first with a real reason.
 _WATCHDOG_SECONDS = 20.0
 
-# Native player method calls go through Flet's platform channel and await a
-# reply from Dart. If the control was unmounted/corrupted (e.g. a previous
-# player close race), that reply can never arrive; an unbounded await would
-# leave the play path wedged forever. Always bound them.
-_NATIVE_PLAY_TIMEOUT = 5.0
-_NATIVE_QUERY_TIMEOUT = 2.0
-
 # Never probe these as HLS: even a bounded prefix fetch is pointless for a
 # direct media file (and extensionless local files are still excluded by the
 # path/host checks in can_switch_quality). Only real playlists are probed.
@@ -83,6 +76,20 @@ _SUBTITLE_DELAY_DEBOUNCE_SEC = 0.25
 # page. They are tracked so app shutdown can await them instead of
 # leaving the write to a loop that is about to close.
 _orphan_tasks: set = set()
+
+# Every native Video event handler. Detached from a replaced control so late
+# events from the old player cannot mutate the fresh session.
+_VIDEO_HANDLER_ATTRS = (
+    "on_duration_change",
+    "on_position_change",
+    "on_error",
+    "on_complete",
+    "on_enter_fullscreen",
+    "on_exit_fullscreen",
+    "on_media_tracks_change",
+    "on_audio_devices_change",
+    "on_load",
+)
 
 
 def _short_variant_label(variant: dict) -> str:
@@ -386,6 +393,15 @@ class ImmersivePlayer(ft.Stack):
         self._is_final_error = False
         self._is_closing = False
         self._was_closed_during_ad = False
+        # Playback state: flet-video/media_kit emits zero duration/position
+        # and a spurious `complete` while the native playlist initializes.
+        # Only positive progress marks the session started; overlay hiding,
+        # option probing and post-start ads wait for that confirmation.
+        self._playback_started = False
+        self._video_loaded = False
+        self._options_probed = False
+        self._post_playback_ad_requested = False
+        self._requested_autoplay = bool(autoplay)
         # Auto-PiP is armed (True) only while video is actually playing.
         self._pip_active = False
         self._watchdog_task: asyncio.Task | None = None
@@ -470,10 +486,21 @@ class ImmersivePlayer(ft.Stack):
             weight=ft.FontWeight.W_600,
         )
 
+        # Non-YouTube sources are built with their real playlist already in
+        # place so Dart performs one `Player.open(media, play: true)` during
+        # setup. Assigning a playlist + calling play() right after mount races
+        # Dart's initial `_openFuture` and could leave Android blank/paused.
+        # YouTube URLs stay empty until resolved, then this control is replaced.
+        initial_playlist: list[fv.VideoMedia] = []
+        if not is_youtube_url(self.resource):
+            initial_playlist = [
+                fv.VideoMedia(self.resource, http_headers=self.http_headers)
+            ]
         self.video = self._build_video(
-            autoplay=autoplay,
+            autoplay=bool(autoplay) and bool(initial_playlist),
             volume=volume,
             muted=muted,
+            playlist=initial_playlist,
         )
 
         self.controls = [
@@ -567,7 +594,89 @@ class ImmersivePlayer(ft.Stack):
             on_exit_fullscreen=self._on_exit_fullscreen,
             on_media_tracks_change=self._on_media_tracks_change,
             on_audio_devices_change=self._on_audio_devices_change,
+            on_load=self._on_load_event,
         )
+
+    @staticmethod
+    def _detach_video_handlers(video) -> None:
+        for handler_name in _VIDEO_HANDLER_ATTRS:
+            try:
+                setattr(video, handler_name, None)
+            except Exception:
+                pass
+
+    def _replace_video_control(
+        self,
+        url: str | None = None,
+        *,
+        autoplay: bool = True,
+        playlist: list[fv.VideoMedia] | None = None,
+    ) -> fv.Video | None:
+        """Replace the Video control with a fresh one carrying its playlist.
+
+        flet-video opens its playlist asynchronously during mount; mutating
+        ``video.playlist`` and immediately calling ``play()`` can race that
+        opening on Android. Replacing the whole control makes Dart open the
+        desired media exactly once, both initially and after resolution /
+        quality switches / retries.
+        """
+        if self._is_closing:
+            return None
+        old_video = getattr(self, "video", None)
+        if url is not None:
+            self.resource = url
+        if playlist is None:
+            playlist = [
+                fv.VideoMedia(self.resource, http_headers=self.http_headers),
+            ]
+        new_video = self._build_video(
+            autoplay=autoplay,
+            volume=getattr(old_video, "volume", 100.0),
+            muted=bool(getattr(old_video, "muted", False)),
+            playback_rate=getattr(old_video, "playback_rate", 1.0),
+            fit=getattr(old_video, "fit", ft.BoxFit.CONTAIN),
+            fullscreen=bool(getattr(old_video, "fullscreen", False)),
+            subtitle_track=(
+                getattr(old_video, "subtitle_track", None)
+                or fv.VideoSubtitleTrack.auto()
+            ),
+            playlist=list(playlist),
+            subtitle_delay=self._subtitle_delay,
+        )
+        if old_video is not None:
+            self._detach_video_handlers(old_video)
+        self.video = new_video
+        if len(self.controls) > 1:
+            self.controls[1] = new_video
+        else:
+            self.controls = [
+                ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
+                new_video,
+                self.overlay,
+            ]
+        self._playback_started = False
+        self._video_loaded = False
+        self._options_probed = False
+        if autoplay:
+            self._is_final_error = False
+
+        # _build_controls created fresh chips; restore their labels and any
+        # already-probed quality/audio options.
+        speed_text = getattr(self, "speed_text", None)
+        if speed_text is not None:
+            try:
+                speed_text.value = f"{self._speeds[self._speed_idx]}x"
+            except Exception:
+                pass
+        if self._subtitle_selection == "embedded" and self._embedded_subtitle_id:
+            self._pending_embedded_subtitle_id = self._embedded_subtitle_id
+        self._apply_probed_stream_options()
+        if self.safe_page is not None:
+            try:
+                register_fullscreen_toast(self.toast_chip, self.toast_text)
+            except Exception:
+                pass
+        return new_video
 
     # --- Controls ---
 
@@ -1188,70 +1297,16 @@ class ImmersivePlayer(ft.Stack):
             )
 
         delay = self._subtitle_delay
-        new_video = self._build_video(
-            autoplay=autoplay,
-            volume=getattr(old_video, "volume", 100.0),
-            muted=bool(getattr(old_video, "muted", False)),
-            playback_rate=getattr(old_video, "playback_rate", 1.0),
-            fit=getattr(old_video, "fit", ft.BoxFit.CONTAIN),
-            fullscreen=bool(getattr(old_video, "fullscreen", False)),
-            subtitle_track=(
-                getattr(old_video, "subtitle_track", None)
-                or fv.VideoSubtitleTrack.auto()
-            ),
-            playlist=[fv.VideoMedia(self.resource, http_headers=self.http_headers)],
-            subtitle_delay=delay,
-        )
-        if self._is_closing:
-            return None
         if not self.is_live and dur_sec > 0 and pos_sec > 3:
             self._pending_seek = pos_sec
-
-        # Detach the outgoing control so late events cannot mutate the new
-        # session while Flet reconciles the replacement.
-        for handler_name in (
-            "on_duration_change",
-            "on_position_change",
-            "on_error",
-            "on_complete",
-            "on_enter_fullscreen",
-            "on_exit_fullscreen",
-            "on_media_tracks_change",
-            "on_audio_devices_change",
-        ):
-            try:
-                setattr(old_video, handler_name, None)
-            except Exception:
-                pass
-        self.video = new_video
-        if len(self.controls) > 1:
-            self.controls[1] = new_video
-        else:
-            self.controls = [
-                ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
-                new_video,
-                self.overlay,
-            ]
-
-        # _build_controls created fresh buttons; restore their labels and any
-        # already-probed quality/audio picker chips.
-        speed_text = getattr(self, "speed_text", None)
-        if speed_text is not None:
-            try:
-                speed_text.value = f"{self._speeds[self._speed_idx]}x"
-            except Exception:
-                pass
-        if self._subtitle_selection == "embedded" and self._embedded_subtitle_id:
-            self._pending_embedded_subtitle_id = self._embedded_subtitle_id
-        self._apply_probed_stream_options()
-        if self.safe_page is not None:
-            try:
-                register_fullscreen_toast(self.toast_chip, self.toast_text)
-            except Exception:
-                pass
-
+        new_video = self._replace_video_control(
+            self.resource,
+            autoplay=autoplay,
+            playlist=[fv.VideoMedia(self.resource, http_headers=self.http_headers)],
+        )
+        if new_video is None or self._is_closing:
+            return None
         if autoplay:
-            self._is_final_error = False
             self._show_progress("Applying subtitle sync...")
             self._start_watchdog()
         else:
@@ -1267,13 +1322,15 @@ class ImmersivePlayer(ft.Stack):
             self.http_headers,
         )
         self._reconnect_count = 0
+        if self._is_closing:
+            return
+        if self._playback_started:
+            if self.control_url:
+                self._start_heartbeat()
+            return
         # Go Back is available from the very first moment — the player must
         # never be a dead end, not even during the pre-roll ad.
         self._show_progress("Loading stream...")
-
-        # Playback starts immediately. The interstitial is requested after
-        # video.play() and runs in the background; it may appear while the
-        # video is already playing. Nothing waits for an ad.
         if self._is_closing:
             return
 
@@ -1291,6 +1348,9 @@ class ImmersivePlayer(ft.Stack):
                 )
             except Exception as ex:
                 logger.warning("YouTube resolution failed: %s", ex)
+            if self._is_closing:
+                logger.info("Playback cancelled — player closed during preparation")
+                return
             if resolved and resolved != self.resource:
                 logger.info("YouTube resolved to direct stream")
                 self.resource = resolved
@@ -1303,58 +1363,78 @@ class ImmersivePlayer(ft.Stack):
                 # positions.
                 self._resolved_media_url = resolved
                 self.source_proxied = False
-
-        if self._is_closing:
-            logger.info("Playback cancelled — player closed during preparation")
-            return
-
-        try:
-            self.video.playlist = [
-                fv.VideoMedia(self.resource, http_headers=self.http_headers),
-            ]
-            self.video.update()
-            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
-            # The play lock is released before this await, so a replacement
-            # play can close this player while native play() is in flight.
-            # Never arm PiP/overlays/heartbeat after that close.
-            if self._is_closing:
-                return
-            self._start_post_playback_ad()
-            self._start_watchdog()
+            # Clear caches from the unresolved placeholder and replace the
+            # empty-playlist control with a fresh one carrying the resolved
+            # media. Dart opens this playlist once during its own setup.
+            self._variants_cache = None
+            self._audio_tracks_cache = None
+            self._native_video_tracks = []
+            self._native_audio_tracks = []
+            self._native_subtitle_tracks = []
+            self._audio_devices = []
             try:
-                playing = await asyncio.wait_for(
-                    self.video.is_playing(), timeout=_NATIVE_QUERY_TIMEOUT
+                new_video = self._replace_video_control(
+                    self.resource, autoplay=self._requested_autoplay
                 )
             except Exception:
-                # A slow/closed platform channel must not fail a start that
-                # may already be playing; the watchdog/position events drive
-                # the overlay from here.
-                logger.debug("is_playing probe failed after start", exc_info=True)
-                playing = False
-            if self._is_closing:
+                logger.exception("YouTube player replacement failed")
+                if not self._is_closing:
+                    self._show_final_error()
                 return
-            if playing:
-                logger.info("Stream playback started successfully for '%s'", self.title)
-                self._hide_overlay()
-                # Auto-PiP is armed only now that video is actually
-                # playing — mounting the player view is not enough
-                # (error/retry overlays used to trigger PiP too).
-                self._arm_auto_pip()
-            self._refresh_pip_availability()
-            self._apply_source_subtitle()
+            if new_video is None or self._is_closing:
+                return
+            # Replace the resolving/possibly-errored overlay state with the
+            # normal loading state for the fresh Video control.
+            self._show_progress("Loading stream...")
+            self._start_watchdog()
             if self.control_url:
                 self._start_heartbeat()
-        except TimeoutError:
-            logger.warning(
-                "Native play() timed out after %.1fs for '%s'",
-                _NATIVE_PLAY_TIMEOUT,
-                self.title,
-            )
-            if not self._is_closing:
-                self._show_final_error()
+            return
+
+        # Non-YouTube: __init__ built the Video with its real playlist and
+        # autoplay, so no playlist mutation or explicit play() call is needed.
+        # Events (or the watchdog) drive the overlay from here.
+        self._start_watchdog()
+        if self.control_url:
+            self._start_heartbeat()
+
+    def _mark_playback_started(self) -> None:
+        """Called on the first positive duration/position event.
+
+        Zero-state events emitted while the Android player initializes must
+        not hide the overlay or trigger a probe/ad prematurely.
+        """
+        if self._playback_started or self._is_closing or self._is_final_error:
+            return
+        self._playback_started = True
+        logger.info("Stream playback started successfully for '%s'", self.title)
+        self._hide_overlay()
+        # Auto-PiP is armed only now that video is actually playing —
+        # mounting the player view is not enough (error/retry overlays used
+        # to trigger PiP too).
+        self._arm_auto_pip()
+        self._refresh_pip_availability()
+        self._apply_source_subtitle()
+        self._start_post_playback_ad()
+        self._schedule_options_probe()
+        if self.control_url:
+            self._start_heartbeat()
+
+    def _schedule_options_probe(self) -> None:
+        if self._options_probed or self._is_closing:
+            return
+        self._options_probed = True
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._run_stream_probe())
+        except RuntimeError:
+            self._options_probed = False
+
+    async def _run_stream_probe(self) -> None:
+        try:
+            await self._probe_stream_options()
         except Exception:
-            logger.exception("start_playback error")
-            self._show_final_error()
+            logger.debug("stream option probe failed", exc_info=True)
 
     def _start_post_playback_ad(self) -> None:
         """Request the interstitial after the video has started.
@@ -1362,13 +1442,18 @@ class ImmersivePlayer(ft.Stack):
         Runs in the background: a preloaded ad appears immediately, an
         on-demand ad appears when it arrives, and the video never waits for
         either. The 30s cooldown and AdService's pending-load guard prevent
-        rapid starts from stacking ads.
+        rapid starts from stacking ads. Requested once per player session,
+        and only after confirmed playback progress — never while Android is
+        still opening the first frame.
         """
+        if self._post_playback_ad_requested:
+            return
         ad = self.ad_service
         if ad is None or self._is_closing:
             return
         try:
             self._ad_task = self.page.run_task(ad.show_interstitial)
+            self._post_playback_ad_requested = True
         except Exception:
             logger.debug("post-playback interstitial not scheduled", exc_info=True)
 
@@ -1389,7 +1474,10 @@ class ImmersivePlayer(ft.Stack):
         never had a value to save.
         """
         if isinstance(value, ft.Duration):
-            return float(value.in_seconds)
+            # `in_seconds` truncates fractional seconds (0.5s -> 0.0), which
+            # would make early playback ticks look like the zero-state events
+            # we must ignore. Keep sub-second precision.
+            return float(value.in_microseconds) / 1_000_000.0
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
@@ -1407,27 +1495,50 @@ class ImmersivePlayer(ft.Stack):
         control = getattr(e, "control", None) if e is not None else None
         return isinstance(control, fv.Video) and control is not self.video
 
-    def _on_duration_change(self, e: ft.ControlEvent | None = None):
-        if self._is_stale_video_event(e):
+    def _on_load_event(self, e: ft.ControlEvent | None = None):
+        """Native player initialized (mpv ready), not media loaded.
+
+        Keep it as readiness diagnostics only — hiding the overlay or probing
+        options here would race the actual media open on Android.
+        """
+        if self._is_stale_video_event(e) or self._is_closing:
             return
-        if not self._overlay_hidden:
-            self._hide_overlay()
+        self._video_loaded = True
+        logger.debug("Native player initialized for '%s'", self.title)
+
+    def _on_duration_change(self, e: ft.ControlEvent | None = None):
+        if self._is_stale_video_event(e) or self._is_closing:
+            return
+        seconds = None
         if e and getattr(e, "data", None) is not None:
             seconds = self._event_seconds(e.data)
-            if seconds is not None and not self.is_live:
-                self._last_duration = seconds
-        self._check_and_trigger_seek()
+        if seconds is not None:
+            if self._playback_started:
+                if not self.is_live:
+                    self._last_duration = seconds
+            elif seconds > 0:
+                if not self.is_live:
+                    self._last_duration = seconds
+                self._mark_playback_started()
+        if self._playback_started:
+            self._check_and_trigger_seek()
 
     def _on_pos_change(self, e: ft.ControlEvent | None = None):
-        if self._is_stale_video_event(e):
+        if self._is_stale_video_event(e) or self._is_closing:
             return
-        if not self._overlay_hidden:
-            self._hide_overlay()
+        seconds = None
         if e and getattr(e, "data", None) is not None:
             seconds = self._event_seconds(e.data)
-            if seconds is not None:
+        if seconds is not None:
+            if seconds > 0:
                 self._last_position = seconds
-        self._check_and_trigger_seek()
+                if not self._playback_started:
+                    self._mark_playback_started()
+            elif self._playback_started:
+                self._last_position = seconds
+        if self._playback_started:
+            self._check_and_trigger_seek()
+            self._maybe_save_position_periodically()
 
     def _maybe_save_position_periodically(self):
         """Throttled VOD-only checkpoint save (~every 10s). Android can kill
@@ -1540,15 +1651,6 @@ class ImmersivePlayer(ft.Stack):
                 logger.debug(
                     "Failed to hide overlay (component might be unmounted): %s", ex
                 )
-            # First successful playback: probe the stream once for quality /
-            # audio options so the button can appear.
-            if not getattr(self, "_options_probed", False):
-                self._options_probed = True
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(self._probe_stream_options())
-                except RuntimeError:
-                    pass
 
     def _enable_tap_to_close(self):
         # Tapping the loading/error surface runs the same close funnel as Back
@@ -1713,6 +1815,8 @@ class ImmersivePlayer(ft.Stack):
             )
             if dur_sec > 0:
                 self._last_duration = dur_sec
+            if self._is_closing:
+                return
 
         self.resource = new_url
         self._show_progress(message)
@@ -1720,17 +1824,15 @@ class ImmersivePlayer(ft.Stack):
         # the live edge and never show a resume seek after quality switches.
         if not self.is_live and dur_sec > 0 and pos_sec > 3:
             self._pending_seek = pos_sec
+        else:
+            self._pending_seek = None
 
         try:
-            self.video.playlist = [
-                fv.VideoMedia(new_url, http_headers=self.http_headers),
-            ]
-            self.video.update()
-            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
-            if self._is_closing:
+            new_video = self._replace_video_control(new_url, autoplay=True)
+            if new_video is None or self._is_closing:
                 return
+            self._safe_update()
             self._start_watchdog()
-            self._apply_source_subtitle()
         except Exception as ex:
             logger.error("Stream switch failed: %s", ex)
             if not self._is_closing:
@@ -1814,16 +1916,19 @@ class ImmersivePlayer(ft.Stack):
         # One external audio rendition plus the manifest default is already
         # a choice; native audio needs at least two tracks.
         has_audio = bool(tracks) or len(self._native_audio_tracks) >= 2
+        changed = False
         q_btn = getattr(self, "quality_btn", None)
         q_row = getattr(self, "quality_row", None)
         if q_btn is not None and q_row is not None:
             if has_quality:
                 q_btn.content = q_row
                 q_btn.padding = ft.Padding(6, 3, 6, 3)
+                changed = True
                 self._refresh_quality_label()
             elif q_btn.content is not None:
                 q_btn.content = None
                 q_btn.padding = 0
+                changed = True
                 try:
                     q_btn.update()
                 except Exception:
@@ -1834,14 +1939,20 @@ class ImmersivePlayer(ft.Stack):
             if has_audio:
                 a_btn.content = a_row
                 a_btn.padding = ft.Padding(6, 3, 6, 3)
+                changed = True
                 self._refresh_audio_label()
             elif a_btn.content is not None:
                 a_btn.content = None
                 a_btn.padding = 0
+                changed = True
                 try:
                     a_btn.update()
                 except Exception:
                     pass
+        if changed:
+            # Android needs the parent tree updated too so the newly-populated
+            # chip repaints without opening Settings first.
+            self._safe_update()
 
     async def _refresh_native_tracks(self) -> None:
         """Query native tracks/outputs once (events may be missed on some builds)."""
@@ -1866,7 +1977,9 @@ class ImmersivePlayer(ft.Stack):
             if isinstance(result, list) and result:
                 setattr(self, attr, list(result))
 
-    async def _probe_stream_options(self, *, refresh: bool = False) -> None:
+    async def _probe_stream_options(
+        self, *, refresh: bool = False, retries: int = 1
+    ) -> None:
         """Fetch HLS variants/audio and native track lists; refresh chips."""
         if self._is_closing:
             return
@@ -1874,7 +1987,10 @@ class ImmersivePlayer(ft.Stack):
         if self.can_switch_quality:
             variants = await self.list_variants(refresh=refresh)
             if variants:
-                await self.list_audio_tracks(refresh=refresh)
+                self._variants_cache = variants
+                audio_tracks = await self.list_audio_tracks(refresh=refresh)
+                if audio_tracks:
+                    self._audio_tracks_cache = audio_tracks
         await self._refresh_native_tracks()
         if not self.is_live:
             await self._detect_live_stream()
@@ -1891,6 +2007,20 @@ class ImmersivePlayer(ft.Stack):
         ):
             self._preferred_variant_applied = True
             await self.apply_variant(pref)
+            return
+        # Track lists / HLS master variants can still be loading just after
+        # the first positive progress tick on Android. Retry once so the
+        # quality chip appears without opening Settings.
+        if (
+            retries > 0
+            and not self._is_closing
+            and not variants
+            and not self._native_video_tracks
+            and not self._native_audio_tracks
+        ):
+            await asyncio.sleep(0.5)
+            if not self._is_closing:
+                await self._probe_stream_options(refresh=True, retries=retries - 1)
 
     def _mark_live(self) -> None:
         """Switch a running player into live-stream mode (no resume/speed)."""
@@ -1911,7 +2041,12 @@ class ImmersivePlayer(ft.Stack):
 
     async def _detect_live_stream(self) -> None:
         """Classify an unknown HLS source as live from its manifest."""
-        if self.is_live or not self.hls_proxy or not self._probe_source_url():
+        if (
+            self.is_live
+            or not self.hls_proxy
+            or not self._probe_source_url()
+            or not self.can_switch_quality
+        ):
             return
         detect = getattr(self.hls_proxy, "detect_live", None)
         if not callable(detect):
@@ -2010,22 +2145,16 @@ class ImmersivePlayer(ft.Stack):
         self._show_progress("Reconnecting stream...")
 
         try:
-            if self.video:
-                self.video.playlist = [
-                    fv.VideoMedia(self.resource, http_headers=self.http_headers),
-                ]
-                self.video.update()
-                await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
+            new_video = self._replace_video_control(self.resource, autoplay=True)
+            if new_video is None or self._is_closing:
+                return
+            self._safe_update()
         except Exception as ex:
             logger.error("Manual retry playback failed: %s", ex)
             if not self._is_closing:
                 self._show_final_error("Retry failed. Stream may be offline.")
             return
-        if self._is_closing:
-            return
         self._start_watchdog()
-        self._arm_auto_pip()
-        self._apply_source_subtitle()
 
     async def _save_current_position(self) -> None:
         """Capture and save playback position on player close for VOD streams."""
@@ -2066,7 +2195,16 @@ class ImmersivePlayer(ft.Stack):
             logger.debug("Saving playback position failed: %s", ex)
 
     def _on_complete(self, e: ft.ControlEvent):
-        if self._is_stale_video_event(e):
+        if self._is_stale_video_event(e) or self._is_closing:
+            return
+        # flet-video forwards every completed-stream value, including the
+        # `false` emitted by media_kit's stop() inside open(). Only an actual
+        # true completion may end/reconnect playback.
+        data = getattr(e, "data", None) if e is not None else None
+        if data is not None and not data:
+            return
+        # Ignore zero-state completion pulses until real playback started.
+        if not self._playback_started:
             return
         # Video finished — nothing is playing, so PiP auto-enter is disarmed.
         self._disarm_auto_pip()

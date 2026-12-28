@@ -3,8 +3,9 @@
 These lock in the 2026-12-28 fixes:
 - start_playback runs outside _play_lock (a slow/abandoned start can never
   wedge every later channel tap behind the lock)
-- native play()/is_playing() calls are bounded (a detached platform channel
-  can never hang the play path forever)
+- the Video control is built/replaced with its playlist already attached so
+  Dart opens it once (no empty-playlist open + immediate play race)
+- YouTube resolution rebuilds the placeholder control only if still open
 - a new deep-link/Open With player closes existing players first, and a
   stale close-save can only remove/exit its own player — never the new view
 """
@@ -150,114 +151,108 @@ class TestStaleCloseSaveCannotHitNewPlayer:
         ), "deep-link launch must let play_stream close the old player, not race it"
 
 
-class TestNativeCallTimeouts:
+class TestPlaybackStartArchitecture:
     @pytest.mark.asyncio
-    async def test_hanging_play_call_times_out_instead_of_wedging(self, monkeypatch):
+    async def test_initial_video_preloads_playlist_without_play_call(self):
         from components.player import immersive_player as ip_mod
 
         player = ip_mod.ImmersivePlayer(
             resource="http://example.com/live.m3u8", title="Live"
         )
-
-        class HangingVideo:
-            def __init__(self):
-                self.playlist = []
-                self.visible = True
-
-            def update(self):
-                pass
-
-            async def play(self):
-                await asyncio.sleep(30)
-
-            async def is_playing(self):
-                return False
-
-        player.video = HangingVideo()
-        monkeypatch.setattr(ip_mod, "_NATIVE_PLAY_TIMEOUT", 0.05)
-        errors = []
-        player._show_final_error = lambda message="Playback failed.": errors.append(
-            message
+        media = player.video.playlist[0]
+        assert media.resource == "http://example.com/live.m3u8"
+        assert player.video.autoplay is True
+        player.video.play = mock.AsyncMock(
+            side_effect=AssertionError("start_playback must not call play()")
         )
+        player._show_progress = mock.Mock()
+        player._start_watchdog = mock.Mock()
+        player._start_heartbeat = mock.Mock()
 
         await asyncio.wait_for(player.start_playback(), timeout=1.0)
-        assert errors, "native play() timeout must surface the error overlay"
+
+        player.video.play.assert_not_awaited()
+        player._start_watchdog.assert_called_once()
+        assert player._start_heartbeat.call_count == 0
 
     @pytest.mark.asyncio
-    async def test_slow_is_playing_probe_does_not_fail_started_playback(
-        self, monkeypatch
-    ):
+    async def test_youtube_resolution_replaces_placeholder_video(self):
+        from components.player import immersive_player as ip_mod
+
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        player = ip_mod.ImmersivePlayer(resource=url, title="YT")
+        old_video = player.video
+        assert old_video.playlist == []
+        assert old_video.autoplay is False
+        resolved = "https://cdn.example/hls/master.m3u8"
+        progress = []
+        player._show_progress = mock.Mock(side_effect=progress.append)
+        player._start_watchdog = mock.Mock()
+        player._start_heartbeat = mock.Mock()
+        player._refresh_pip_availability = mock.Mock()
+
+        with mock.patch(
+            "services.youtube_resolver.resolve_youtube_url",
+            new=mock.AsyncMock(return_value=resolved),
+        ):
+            await asyncio.wait_for(player.start_playback(), timeout=1.0)
+
+        assert player.resource == resolved
+        assert player._resolved_media_url == resolved
+        assert player.video is not old_video
+        assert player.video.playlist[0].resource == resolved
+        assert player.video.autoplay is True
+        assert old_video.on_position_change is None
+        assert old_video.on_duration_change is None
+        assert old_video.on_complete is None
+        assert old_video.on_load is None
+        assert player._playback_started is False
+        assert progress == [
+            "Loading stream...",
+            "Resolving YouTube stream...",
+            "Loading stream...",
+        ]
+        player._start_watchdog.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_close_while_youtube_resolving_does_not_replace_or_rearm(self):
+        """Closing the player during the resolver await must not mount a new
+        Video, start the watchdog/heartbeat, or touch overlay state."""
         from components.player import immersive_player as ip_mod
 
         player = ip_mod.ImmersivePlayer(
-            resource="http://example.com/live.m3u8", title="Live"
+            resource="https://www.youtube.com/watch?v=dQw4w9WgXcQ", title="YT"
         )
-
-        class SlowQueryVideo:
-            def __init__(self):
-                self.playlist = []
-                self.visible = True
-
-            def update(self):
-                pass
-
-            async def play(self):
-                pass
-
-            async def is_playing(self):
-                await asyncio.sleep(30)
-
-        player.video = SlowQueryVideo()
-        monkeypatch.setattr(ip_mod, "_NATIVE_QUERY_TIMEOUT", 0.05)
-        errors = []
-        player._show_final_error = lambda message="Playback failed.": errors.append(
-            message
-        )
-
-        await asyncio.wait_for(player.start_playback(), timeout=1.0)
-        assert errors == []
-
-    @pytest.mark.asyncio
-    async def test_close_while_play_is_awaiting_does_not_rearm_pip_or_ui(self):
-        """The play lock is released before start_playback awaits native play();
-        a replacement player may close this one mid-await. The post-await path
-        must not re-arm PiP, show overlays or start the control heartbeat."""
-        from components.player import immersive_player as ip_mod
-
-        player = ip_mod.ImmersivePlayer(
-            resource="http://example.com/live.m3u8", title="Live"
-        )
+        old_video = player.video
         started = asyncio.Event()
         release = asyncio.Event()
 
-        class ControlledVideo:
-            def __init__(self):
-                self.playlist = []
-                self.visible = True
+        async def slow_resolve(url):
+            started.set()
+            await release.wait()
+            return "https://cdn.example/hls/master.m3u8"
 
-            def update(self):
-                pass
-
-            async def play(self):
-                started.set()
-                await release.wait()
-
-            async def is_playing(self):
-                return True
-
-        player.video = ControlledVideo()
+        player._show_progress = mock.Mock()
+        player._start_watchdog = mock.Mock()
+        player._start_heartbeat = mock.Mock()
         player.control_url = "http://127.0.0.1:9999/control/token/"
-        calls = []
-        player._hide_overlay = lambda: calls.append("hide_overlay")
-        player._arm_auto_pip = lambda: calls.append("arm_pip")
-        player._refresh_pip_availability = lambda: calls.append("refresh_pip")
-        player._apply_source_subtitle = lambda: calls.append("apply_subtitle")
-        player._start_heartbeat = lambda: calls.append("heartbeat")
+        events = []
+        player._hide_overlay = lambda: events.append("hide_overlay")
+        player._arm_auto_pip = lambda: events.append("arm_pip")
+        player._refresh_pip_availability = lambda: events.append("refresh_pip")
 
-        task = asyncio.create_task(player.start_playback())
-        await asyncio.wait_for(started.wait(), timeout=1.0)
-        player._is_closing = True
-        release.set()
-        await asyncio.wait_for(task, timeout=1.0)
+        with mock.patch(
+            "services.youtube_resolver.resolve_youtube_url",
+            new=slow_resolve,
+        ):
+            task = asyncio.create_task(player.start_playback())
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            player._is_closing = True
+            release.set()
+            await asyncio.wait_for(task, timeout=1.0)
 
-        assert calls == []
+        assert player.video is old_video
+        assert player.resource == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        player._start_watchdog.assert_not_called()
+        player._start_heartbeat.assert_not_called()
+        assert events == []

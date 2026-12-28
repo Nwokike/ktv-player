@@ -419,7 +419,7 @@ def SearchScreen(
                 )
 
             local_controls.append(
-                NativeAdSlot(slot_key="search-local", variant="small")
+                NativeAdSlot(slot_key="search-local", variant="medium")
             )
             body = ft.Column(
                 controls=local_controls,
@@ -427,7 +427,11 @@ def SearchScreen(
                 scroll=ft.ScrollMode.AUTO,
             )
 
-    column_controls = [header, body]
+    column_controls = [
+        header,
+        NativeAdSlot(slot_key="search-top", variant="small"),
+        body,
+    ]
 
     return ft.Container(
         expand=True,

@@ -643,6 +643,7 @@ class TestEventParsing:
         previous duration stale across playlist swaps."""
         player = self._player()
         player._overlay_hidden = True
+        player._playback_started = True
         player._check_and_trigger_seek = lambda: None
         player._last_duration = 600.0
 

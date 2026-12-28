@@ -64,7 +64,7 @@ def test_video_card_thumbnail_fills_the_card():
     assert played == ["/videos/Movie.mp4"]
 
 
-def test_video_card_portrait_frame_and_frosted_mismatch():
+def test_video_card_portrait_frame_and_always_cover_mismatch():
     from components.video_card import _media, folder_grid_mode
 
     video = LocalVideo(
@@ -84,13 +84,13 @@ def test_video_card_portrait_frame_and_frosted_mismatch():
     assert frame.content.aspect_ratio == 0.67
     assert frame.style.padding == ft.Padding.all(8)
 
-    # A portrait video's thumbnail does not fit a landscape cell: the media
-    # stack uses the frosted-fill CONTAIN layer instead of cropping it.
+    # Even when a portrait thumbnail is placed in a landscape cell it fills
+    # the whole card with COVER; there is no inset/frosted side-by-side path.
     landscape = _media(video, "landscape")
-    assert isinstance(landscape, ft.Stack)
-    images = [c for c in _walk(landscape) if isinstance(c, ft.Image)]
-    assert any(c.fit == ft.BoxFit.CONTAIN for c in images)
-    assert any(getattr(c, "blur", 0) == 18 for c in _walk(landscape))
+    assert isinstance(landscape, ft.Image)
+    assert landscape.fit == ft.BoxFit.COVER
+    assert landscape.expand is True
+    assert not any(getattr(c, "blur", 0) for c in _walk(landscape))
 
     portrait_folder = [
         LocalVideo(name=f"p{i}.mp4", path=f"/p{i}", width=1080, height=1920)
@@ -102,6 +102,38 @@ def test_video_card_portrait_frame_and_frosted_mismatch():
         for i in range(3)
     ]
     assert folder_grid_mode(landscape_folder) == "landscape"
+
+
+def test_video_card_camera_rotation_uses_thumbnail_orientation(tmp_path):
+    """MediaStore can report 1920x1080 for a portrait camera clip; the
+    rotated thumbnail (108x192) must drive folder mode and displayed facts."""
+    from components.video_card import _media, folder_grid_mode
+
+    thumb = tmp_path / "camera_thumb.png"
+    # Minimal PNG header: 8-byte signature + length + IHDR, with dimensions
+    # at bytes 16:20 (width) and 20:24 (height).
+    thumb.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR"
+        + (108).to_bytes(4, "big")
+        + (192).to_bytes(4, "big")
+        + b"\x08\x02\x00\x00\x00"
+    )
+    video = LocalVideo(
+        name="Camera 001.mp4",
+        path="/videos/Camera 001.mp4",
+        width=1920,
+        height=1080,
+        thumbnail=str(thumb),
+    )
+    assert folder_grid_mode([video]) == "portrait"
+    card = VideoCard(video=video, on_play=lambda p: None, mode="portrait")
+    texts = [t.value for t in walk_texts(card)]
+    assert any("1080x1920" in (t or "") for t in texts)
+    assert not any("1920x1080" in (t or "") for t in texts)
+    media = _media(video, "portrait")
+    assert isinstance(media, ft.Image)
+    assert media.fit == ft.BoxFit.COVER
 
 
 def test_video_card_menu_callbacks():

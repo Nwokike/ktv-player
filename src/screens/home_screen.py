@@ -12,6 +12,7 @@ from components.empty_state import EmptyState
 from components.filter_bar import FilterBar
 from components.header import Header
 from components.loading_state import LoadingState
+from components.native_ad import NativeAdSlot
 from components.recently_watched import RecentlyWatched
 from core.constants import (
     ERR_PLAYBACK_FAILED,
@@ -374,6 +375,7 @@ def HomeScreen() -> Control:
                 controls=[
                     header,
                     recently,
+                    NativeAdSlot(slot_key="home-top", variant="small"),
                     filter_bar,
                     body,
                     dialog,

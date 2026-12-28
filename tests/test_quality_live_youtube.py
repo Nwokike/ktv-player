@@ -166,6 +166,7 @@ async def test_live_duration_ignored_and_position_not_saved():
 @pytest.mark.asyncio
 async def test_live_quality_switch_skips_position_seek():
     p = _player(is_live=True)
+    old_video = p.video
     p.hls_proxy = mock.MagicMock()
     p.hls_proxy.get_proxy_url.return_value = "http://127.0.0.1:1/pinned.m3u8"
     p.video.get_current_position = mock.AsyncMock(return_value=ft.Duration(seconds=26))
@@ -174,13 +175,16 @@ async def test_live_quality_switch_skips_position_seek():
     p.video.update = mock.Mock()
     p._start_watchdog = mock.Mock()
     await p.apply_variant(0)
-    p.video.get_current_position.assert_not_awaited()
-    p.video.get_duration.assert_not_awaited()
+    old_video.get_current_position.assert_not_awaited()
+    old_video.get_duration.assert_not_awaited()
     assert p._pending_seek is None
+    assert p.video is not old_video
+    assert p.video.playlist[0].resource == "http://127.0.0.1:1/pinned.m3u8"
 
 
 def test_live_completion_reconnects_instead_of_vod_overlay():
     p = _player(is_live=True)
+    p._playback_started = True
     p._last_duration = 67.0
     p._last_position = 66.0
     with (

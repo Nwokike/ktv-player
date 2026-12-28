@@ -108,28 +108,40 @@ class TestApplyVariant:
     @pytest.mark.asyncio
     async def test_vod_switch_restores_position(self):
         p = self._player()
+        old_video = p.video
         await p.apply_variant(0)
         assert p._current_variant == 0
         assert p.resource == "http://127.0.0.1:1/pinned.m3u8"
-        p.video.play.assert_awaited_once()
-        # Seek is deferred: media isn't loaded yet at play() time, so the
+        assert p.video is not old_video
+        assert p.video.playlist[0].resource == "http://127.0.0.1:1/pinned.m3u8"
+        assert p.video.autoplay is True
+        assert old_video.on_position_change is None
+        assert p._playback_started is False
+        # Seek is deferred: media isn't loaded yet at fresh-open time, so the
         # seek would be a no-op. _swap_media records the target in _pending_seek.
-        p.video.seek.assert_not_awaited()
+        p.video.seek = mock.AsyncMock()
+        p.video.get_duration = mock.AsyncMock(return_value=ft.Duration(seconds=600))
+        p.video.get_current_position = mock.AsyncMock(
+            return_value=ft.Duration(seconds=0)
+        )
         assert p._pending_seek == 42
 
-        # Simulate playback tick after media loads
+        # Simulate first positive playback tick after media loads. Avoid the
+        # background probe here; this test only exercises seek scheduling.
+        p._options_probed = True
         with mock.patch.object(
             ImmersivePlayer, "page", new_callable=mock.PropertyMock
         ) as mock_page:
             import asyncio
+            from types import SimpleNamespace
 
             def _run(coro, *a, **kw):
                 return asyncio.create_task(coro(*a, **kw))
 
             mock_page.return_value = mock.MagicMock()
             mock_page.return_value.run_task.side_effect = _run
-            p._on_pos_change()
-            await asyncio.sleep(0.1)
+            p._on_pos_change(SimpleNamespace(data=ft.Duration(seconds=0.5)))
+            await asyncio.sleep(0.15)
         p.video.seek.assert_awaited_once_with(ft.Duration(seconds=42))
         assert p._pending_seek is None
         p._start_watchdog.assert_called_once()
@@ -137,11 +149,16 @@ class TestApplyVariant:
     @pytest.mark.asyncio
     async def test_live_switch_skips_seek(self):
         p = self._player()
+        p.is_live = True
+        old_video = p.video
         p.video.get_duration = mock.AsyncMock(return_value=ft.Duration(seconds=0))
         await p.apply_variant(1)
         assert p._current_variant == 1
         assert p._pending_seek is None
-        p.video.seek.assert_not_called()
+        old_video.get_current_position.assert_not_awaited()
+        old_video.get_duration.assert_not_awaited()
+        assert p.video is not old_video
+        assert p.video.playlist[0].resource == "http://127.0.0.1:1/pinned.m3u8"
 
     @pytest.mark.asyncio
     async def test_auto_resets_pin_to_original(self):

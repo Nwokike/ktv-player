@@ -215,6 +215,7 @@ class TestPlayerTracksAndClose:
     @pytest.mark.asyncio
     async def test_vod_completion_resets_position_without_overlay(self):
         p = self._player()
+        p._playback_started = True
         p._last_duration = 300.0
         p._last_position = 296.0
         p.control_url = "http://127.0.0.1:9/control/t/"
@@ -236,6 +237,7 @@ class TestPlayerTracksAndClose:
     @pytest.mark.asyncio
     async def test_spurious_early_complete_keeps_resume_checkpoint(self):
         p = self._player()
+        p._playback_started = True
         p._last_duration = 1440.0
         p._last_position = 447.0
         p._initial_resume_position = 447.0

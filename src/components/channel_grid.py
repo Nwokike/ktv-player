@@ -111,7 +111,7 @@ def ChannelGrid(
                 )
             )
     sections.append(
-        NativeAdSlot(slot_key=f"grid-bottom-{current_page}", variant="small")
+        NativeAdSlot(slot_key=f"grid-bottom-{current_page}", variant="medium")
     )
 
     if total_pages > 1:

@@ -109,21 +109,20 @@ class TestReconnectStream:
     """Tests for reconnect_stream -- actual reconnection logic."""
 
     @pytest.mark.asyncio
-    async def test_reconnect_stream_resets_playlist_and_plays(self):
-        """reconnect_stream should re-create the playlist, call play() and
-        arm the watchdog so a silent stall still resolves."""
+    async def test_reconnect_stream_replaces_video_and_arms_watchdog(self):
+        """reconnect_stream should replace the Video with a fresh preloaded
+        playlist (no racy play()) and arm the watchdog."""
         player = mock.MagicMock()
         player._is_closing = False
-        player.video = mock.MagicMock()
-        player.video.play = mock.AsyncMock()
         player.resource = "http://example.com/stream"
-        player.http_headers = {}
+        player._replace_video_control.return_value = mock.MagicMock()
 
         await reconnect_stream(player)
 
-        assert player.video.playlist is not None
-        assert player.video.update.called
-        assert player.video.play.called
+        player._replace_video_control.assert_called_once_with(
+            "http://example.com/stream", autoplay=True
+        )
+        player._safe_update.assert_called_once()
         player._start_watchdog.assert_called_once()
 
     @pytest.mark.asyncio
@@ -135,21 +134,19 @@ class TestReconnectStream:
 
         await reconnect_stream(player)
 
-        assert not player.video.play.called
+        player._replace_video_control.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_reconnect_stream_shows_error_on_failure(self):
-        """If play() fails, reconnect_stream should show final error."""
+        """If replacing the player fails, reconnect_stream shows final error."""
         player = mock.MagicMock()
         player._is_closing = False
-        player.video = mock.MagicMock()
-        player.video.play = mock.AsyncMock(side_effect=Exception("Playback failed"))
         player.resource = "http://example.com/stream"
-        player.http_headers = {}
+        player._replace_video_control.side_effect = Exception("Playback failed")
 
         await reconnect_stream(player)
 
-        assert player._show_final_error.called
+        player._show_final_error.assert_called_once()
 
 
 class TestPlaybackStatesAndWatchdog:
@@ -220,21 +217,22 @@ class TestPlaybackStatesAndWatchdog:
     @pytest.mark.asyncio
     async def test_manual_retry_resets_state_and_arms_watchdog(self):
         p = self._player()
+        old_video = p.video
         p._reconnect_count = 4
         p._is_final_error = True
-        p.video.play = mock.AsyncMock()
-        p.video.update = mock.Mock()
         p._start_watchdog = mock.Mock()
         await p._manual_retry()
         assert p._reconnect_count == 0
         assert p._is_final_error is False
+        assert p.video is not old_video
+        assert old_video.on_position_change is None
         assert p.back_error_btn.visible is True  # escape stays during retry
         p._start_watchdog.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_manual_retry_error_shows_buttons_again(self):
         p = self._player()
-        p.video.play = mock.AsyncMock(side_effect=Exception("boom"))
+        p._replace_video_control = mock.Mock(side_effect=Exception("boom"))
         p._start_watchdog = mock.Mock()
         await p._manual_retry()
         assert p._is_final_error is True
@@ -288,6 +286,7 @@ class TestVodResumeAndPositionTracking:
         from database.manager import db_manager
 
         p = self._player("http://example.com/movie.mp4")
+        p._playback_started = True
         p._last_duration = 600.0
         p._last_position = 596.0
         with mock.patch.object(
