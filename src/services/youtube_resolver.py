@@ -1,17 +1,17 @@
 """YouTube URL resolver — pure-Python InnerTube client (no yt-dlp binary).
 
-Ported from the akili app's services/youtube_resolver.py with additions for
-KTV Player:
+Follows the newer client strategy (IOS_PRODUCER first, then ANDROID):
   - consent-bypass cookies (SOCS/CONSENT) so page fetches don't bounce to
     consent.youtube.com;
   - /live channel URLs: the video ID is extracted from the fetched page;
-  - hlsManifestUrl preferred for live streams (falls back to progressive
-    MP4 formats, then signature-cipher deciphering, then the original URL).
+  - hlsManifestUrl preferred for live AND regular videos, giving an HLS
+    master playlist with 144p–1080p variants that the player's quality
+    probing can select just like any other HLS source;
+  - falls back to progressive MP4 formats, signature-cipher deciphering,
+    then the original URL.
 
-Regular videos resolve to unthrottled direct URLs via the ANDROID client
-context. Live streams are best-effort: YouTube gates bare clients on some
-networks (LIVE_STREAM_OFFLINE), so the original URL is returned on failure —
-desktop mpv can still fall back to a system yt-dlp.
+Playback does not need a remuxing dependency: mpv streams the HLS master
+directly, unlike download flows that must merge separate audio/video files.
 """
 
 import json
@@ -41,6 +41,47 @@ _YT_HOSTS = (
     "m.youtube.com",
     "youtu.be",
     "music.youtube.com",
+)
+
+# IOS_PRODUCER returns an HLS master playlist (plus adaptive formats) with
+# range-friendly signed URLs and works over ordinary httpx. ANDROID stays as
+# the fallback for videos where the iOS client refuses or returns no stream.
+_PLAYER_CLIENTS = (
+    {
+        "name": "IOS_PRODUCER",
+        "client": {
+            "clientName": "IOS_PRODUCER",
+            "clientVersion": "0.147.945",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+        },
+        "headers": {
+            "User-Agent": (
+                "com.google.ios.youtubeproducer/0.147.945 "
+                "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            ),
+            "X-YouTube-Client-Name": "92",
+            "X-YouTube-Client-Version": "0.147.945",
+        },
+    },
+    {
+        "name": "ANDROID",
+        "client": {
+            "clientName": "ANDROID",
+            "clientVersion": "21.02.35",
+            "androidSdkVersion": 30,
+            "platform": "MOBILE",
+            "osName": "Android",
+            "osVersion": "11",
+        },
+        "headers": {
+            "User-Agent": (
+                "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip"
+            )
+        },
+    },
 )
 
 
@@ -371,35 +412,58 @@ async def resolve_youtube_url(url: str) -> str:
                 "QUl6YVN5QU9fRkosU2xxVThRNFNURUhMR0NpbHdfWTlfMTFxY1c4"
             ).decode("utf-8")
 
-        # 1. InnerTube ANDROID client — unthrottled direct links (VOD)
+        # 1. InnerTube player responses — prefer a client that returns an
+        # HLS manifest (live and VOD), then fall back to the legacy format.
         player_response = page_response
         player_url = f"https://www.youtube.com/youtubei/v1/player?key={api_key}"
-        payload = {
-            "videoId": video_id,
-            "context": {
-                "client": {
-                    "clientName": "ANDROID",
-                    "clientVersion": "21.02.35",
-                    "androidSdkVersion": 30,
-                    "platform": "MOBILE",
-                    "osName": "Android",
-                    "osVersion": "11",
-                }
-            },
-        }
-        api_headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip",
-        }
-        try:
-            res = await client.post(player_url, json=payload, headers=api_headers)
-            if res.status_code == 200:
+        for spec in _PLAYER_CLIENTS:
+            payload = {
+                "videoId": video_id,
+                "context": {"client": dict(spec["client"])},
+                "contentCheckOk": True,
+                "racyCheckOk": True,
+                "playbackContext": {
+                    "contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}
+                },
+            }
+            api_headers = {
+                "Content-Type": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+                **spec["headers"],
+            }
+            try:
+                logger.info(
+                    "Calling InnerTube player API with %s client...",
+                    spec["name"],
+                )
+                res = await client.post(player_url, json=payload, headers=api_headers)
+                if res.status_code != 200:
+                    logger.warning(
+                        "InnerTube %s returned HTTP %s",
+                        spec["name"],
+                        res.status_code,
+                    )
+                    continue
                 candidate = res.json()
-                # Keep whichever response actually has streaming data
-                if candidate.get("streamingData"):
+                streaming = candidate.get("streamingData") or {}
+                if streaming:
                     player_response = candidate
-        except Exception as e:
-            logger.warning("InnerTube ANDROID player request failed: %s", e)
+                    playability = candidate.get("playabilityStatus", {})
+                    if playability.get("status") not in (None, "OK"):
+                        logger.warning(
+                            "Playability warning (%s): %s - %s",
+                            spec["name"],
+                            playability.get("status"),
+                            playability.get("reason"),
+                        )
+                    if streaming.get("hlsManifestUrl"):
+                        break
+            except Exception as e:
+                logger.warning(
+                    "InnerTube %s player request failed: %s",
+                    spec["name"],
+                    e,
+                )
 
         if not player_response:
             logger.warning("No player response available, returning original URL")
@@ -407,7 +471,8 @@ async def resolve_youtube_url(url: str) -> str:
 
         streaming_data = player_response.get("streamingData", {})
 
-        # 2. Lives: prefer the HLS manifest (multi-variant master)
+        # 2. Live + regular videos: prefer the HLS master playlist. The
+        # player probes its variants and exposes them as normal qualities.
         hls = streaming_data.get("hlsManifestUrl")
         if hls:
             logger.info("Resolved via hlsManifestUrl")

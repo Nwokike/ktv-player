@@ -23,9 +23,12 @@ def test_card_wraps_gesture_detector_when_long_press_given():
     assert hit == [v]
 
 
-def test_card_stays_plain_button_without_long_press():
+def test_card_stays_plain_stack_without_long_press():
+    from flet_tree import walk_buttons
+
     card = VideoCard(video=_video(), on_play=lambda p: None)
-    assert isinstance(card, ft.FilledButton)
+    assert isinstance(card, ft.Stack)
+    assert next(iter(walk_buttons(card))) is not None
 
 
 def test_delete_flow_uses_mediastore_then_rescans(tmp_path):
@@ -70,12 +73,12 @@ def _make_file(tmp_path, name):
     return p
 
 
-def test_local_screen_wires_long_press_to_folder_tiles():
+def test_local_screen_wires_menu_delete_to_folder_tiles():
     src = inspect.getsource(local_screen.LocalScreen)
-    assert "on_long_press_video=_on_video_long_press" in src
-    assert "on_video_menu=" in src
-    assert "async def _video_menu" in src
-    assert "show_dialog" in src
+    assert "on_delete_video=" in src
+    assert "async def _delete_from_menu" in src
+    assert "async def _delete_video" in src
+    assert "AlertDialog" not in src
 
 
 def test_windows_defaults_are_merged_with_storage_paths(monkeypatch):

@@ -114,6 +114,7 @@ def parse_playback_extras(route: str) -> dict:
         "session": None,
         "variant": None,
         "source_id": None,
+        "live": False,
     }
     try:
         query = urllib.parse.parse_qs(urllib.parse.urlparse(route).query)
@@ -169,5 +170,14 @@ def parse_playback_extras(route: str) -> dict:
             extras["source_id"] = _b64_text(raw_source_id)
         except Exception:
             extras["source_id"] = raw_source_id
+
+    raw_live = query.get("live", query.get("is_live", [None]))[0]
+    if raw_live is not None:
+        extras["live"] = str(raw_live).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
 
     return extras

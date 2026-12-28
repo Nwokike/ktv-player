@@ -26,13 +26,16 @@ def test_channel_card_scales_up_on_focus_and_back_on_blur():
 
 
 def test_video_card_scales_up_on_focus_and_back_on_blur():
+    from flet_tree import walk_buttons
+
     card = VideoCard(
         video=LocalVideo(name="v.mp4", path="/v.mp4", size=1), on_play=lambda p: None
     )
-    card.on_focus(SimpleNamespace())
-    assert card.scale == 1.04
-    card.on_blur(SimpleNamespace())
-    assert card.scale == 1.0
+    frame = next(iter(walk_buttons(card)))
+    frame.on_focus(SimpleNamespace())
+    assert frame.scale == 1.04
+    frame.on_blur(SimpleNamespace())
+    assert frame.scale == 1.0
 
 
 def test_focus_handlers_survive_unattached_cards():

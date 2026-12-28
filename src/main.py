@@ -750,13 +750,19 @@ class AppController:
         # Favorite star only for in-app channel plays — deep links AND local
         # videos open the player without it (history is saved for both).
         # Source metadata lets the player re-pin quality/audio via the proxy.
+        is_channel_play = not (from_deep_link or is_local_media_url(url))
+        if from_deep_link:
+            is_live = bool((extras or {}).get("live"))
+        else:
+            is_live = is_channel_play
         player = ImmersivePlayer(
             resource=resource_url,
             title=title,
             http_headers=headers,
             on_close=lambda: self._close_player(),
             ad_service=self.ad_service,
-            show_favorite=not (from_deep_link or is_local_media_url(url)),
+            show_favorite=is_channel_play,
+            is_live=is_live,
             hls_proxy=self.hls_proxy,
             source_url=url,
             source_referer=referer_header,
@@ -1261,6 +1267,9 @@ class AppController:
         try:
             pos_sec = player._last_position
             dur_sec = player._last_duration
+            if getattr(player, "is_live", False):
+                logger.debug("close-path: live stream position save skipped")
+                return
             if player.source_url and dur_sec > 0 and pos_sec > 3:
                 if pos_sec >= (dur_sec - 5):
                     pos_sec = 0.0

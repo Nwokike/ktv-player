@@ -114,7 +114,7 @@ def _more_apps_subtitle(page) -> str:
     return (
         "All our apps on Google Play"
         if _is_store_device(page)
-        else "Sherlock, DDGS, CollabShell and more"
+        else "Sherlock, DDGS, Colab and more"
     )
 
 

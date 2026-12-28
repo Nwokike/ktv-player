@@ -69,8 +69,9 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         alignment=ft.Alignment.CENTER,
     )
 
-    # Quality button (in bottom controls alongside speed/settings): appears
-    # once stream options are probed (multi-variant and/or multi-audio).
+    # Quality chip (in bottom controls before speed): appears once stream
+    # options are detected. Opening it uses the same Player Settings dialog
+    # as the settings button — one quality/audio surface, not a second modal.
     # Kept mounted with content=None until options are detected to ensure
     # media_kit Flutter widget tree mounts it properly.
     quality_text = ft.Text(
@@ -78,7 +79,8 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         size=11,
         color=ft.Colors.WHITE,
         weight=ft.FontWeight.W_600,
-        no_wrap=True,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
     )
     quality_row = ft.Row(
         controls=[
@@ -87,6 +89,7 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         ],
         spacing=2,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        tight=True,
     )
     quality_btn = ft.Container(
         content=None,
@@ -94,20 +97,22 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         border_radius=4,
         ink=True,
         tooltip="Quality",
-        on_click=lambda e: player_inst.page.run_task(player_inst._open_quality_picker),
+        on_click=lambda e: player_inst.page.run_task(player_inst._open_player_settings),
     )
     player_inst.quality_btn = quality_btn
     player_inst.quality_row = quality_row
     player_inst.quality_text = quality_text
 
-    # Audio track button (in bottom controls alongside quality): appears
-    # when stream has multiple selectable audio renditions.
+    # Audio track chip (before speed, next to quality): appears when the
+    # stream has multiple selectable audio renditions. Opens the same
+    # Player Settings dialog.
     audio_text = ft.Text(
         "Audio",
         size=11,
         color=ft.Colors.WHITE,
         weight=ft.FontWeight.W_600,
-        no_wrap=True,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
     )
     audio_row = ft.Row(
         controls=[
@@ -116,6 +121,7 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         ],
         spacing=2,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        tight=True,
     )
     audio_btn = ft.Container(
         content=None,
@@ -123,7 +129,7 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         border_radius=4,
         ink=True,
         tooltip="Audio Track",
-        on_click=lambda e: player_inst.page.run_task(player_inst._open_quality_picker),
+        on_click=lambda e: player_inst.page.run_task(player_inst._open_player_settings),
     )
     player_inst.audio_btn = audio_btn
     player_inst.audio_row = audio_row
@@ -272,9 +278,9 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                speed_container,
                 quality_btn,
                 audio_btn,
+                speed_container,
                 *([fav_btn] if show_fav else []),
                 camera_btn,
                 sub_btn,
@@ -308,9 +314,9 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
                     text_style=ft.TextStyle(size=12, color=ft.Colors.WHITE),
                 ),
                 fv.VideoSpacer(),
-                speed_container,
                 quality_btn,
                 audio_btn,
+                speed_container,
                 *([fav_btn] if show_fav else []),
                 camera_btn,
                 sub_btn,

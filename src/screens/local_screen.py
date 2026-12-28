@@ -28,6 +28,7 @@ from core.constants import (
     LBL_NO_LOCAL_VIDEOS,
     LBL_SCANNING_DEVICE,
 )
+from core.theme import AppColors
 from services.local_scanner import get_default_scan_paths, scan_videos
 from state.controller_ctx import ControllerMethodsCtx
 
@@ -285,46 +286,7 @@ def LocalScreen() -> Control:
         async def _async_remove(p: str):
             await _remove_custom_path(p)
 
-        from flet import context
-
         from components.native_ad import NativeAdSlot
-
-        def _on_video_long_press(v):
-            asyncio.create_task(_video_menu(v))
-
-        async def _video_menu(v):
-            page = context.page
-
-            async def _play(e=None):
-                page.pop_dialog()
-                on_play(v.path)
-
-            async def _delete(e=None):
-                page.pop_dialog()
-                await _delete_video(v, page)
-
-            async def _cancel(e=None):
-                page.pop_dialog()
-
-            page.show_dialog(
-                ft.AlertDialog(
-                    title=ft.Text(v.name, size=15, weight=ft.FontWeight.BOLD),
-                    content=ft.Text(
-                        "Play this video, or delete it from the device?",
-                        size=12,
-                    ),
-                    actions=[
-                        ft.TextButton("Play", on_click=_play),
-                        ft.TextButton(
-                            "Delete",
-                            icon=ft.Icons.DELETE_OUTLINE,
-                            style=ft.ButtonStyle(color=ft.Colors.RED_400),
-                            on_click=_delete,
-                        ),
-                        ft.TextButton("Cancel", on_click=_cancel),
-                    ],
-                )
-            )
 
         async def _await_consent_delete(content_uri: str) -> bool:
             """Wait for the user to answer the system delete dialog.
@@ -397,7 +359,57 @@ def LocalScreen() -> Control:
                 return
             notify(f"Deleted {v.name}")
 
-        tiles: list[Control] = []
+        async def _delete_from_menu(v):
+            from flet import context as flet_context
+
+            await _delete_video(v, flet_context.page)
+
+        total_videos = sum(f.count for f in filtered_folders)
+        tiles: list[Control] = [
+            ft.Container(
+                padding=ft.Padding.only(left=12, right=12, top=8, bottom=6),
+                content=ft.Row(
+                    spacing=10,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(
+                            width=38,
+                            height=38,
+                            border_radius=12,
+                            bgcolor=ft.Colors.with_opacity(0.15, AppColors.PRIMARY),
+                            alignment=ft.Alignment.CENTER,
+                            content=ft.Icon(
+                                ft.Icons.PLAY_CIRCLE_FILL_ROUNDED,
+                                size=22,
+                                color=AppColors.PRIMARY,
+                            ),
+                        ),
+                        ft.Column(
+                            tight=True,
+                            spacing=1,
+                            expand=True,
+                            controls=[
+                                ft.Text(
+                                    "Local Library",
+                                    size=16,
+                                    weight=ft.FontWeight.W_700,
+                                ),
+                                ft.Text(
+                                    f"{len(filtered_folders)} folder"
+                                    f"{'s' if len(filtered_folders) != 1 else ''}"
+                                    f" \u00b7 {total_videos} video"
+                                    f"{'s' if total_videos != 1 else ''}",
+                                    size=11,
+                                    color=ft.Colors.ON_SURFACE_VARIANT,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            )
+        ]
         for idx, f in enumerate(filtered_folders):
             is_c = f.path in custom_paths
             tiles.append(
@@ -410,8 +422,7 @@ def LocalScreen() -> Control:
                     on_play=on_play,
                     is_custom=is_c,
                     on_remove_custom=lambda p: asyncio.create_task(_async_remove(p)),
-                    on_long_press_video=_on_video_long_press,
-                    on_video_menu=lambda v: asyncio.create_task(_video_menu(v)),
+                    on_delete_video=lambda v: asyncio.create_task(_delete_from_menu(v)),
                 )
             )
             # Insert a native card after the 5th folder (index 4)
@@ -437,7 +448,8 @@ def LocalScreen() -> Control:
                 ft.ListView(
                     controls=tiles,
                     expand=True,
-                    spacing=4,
+                    spacing=6,
+                    padding=ft.Padding.symmetric(horizontal=8),
                     build_controls_on_demand=True,
                 ),
             ],

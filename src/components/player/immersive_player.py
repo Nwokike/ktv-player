@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -11,6 +12,7 @@ import flet as ft
 import flet_video as fv
 
 from core.theme import AppColors
+from core.utils import compact_label
 from database.manager import db_manager
 from services.youtube_resolver import is_youtube_url
 from utils.notifications import (
@@ -33,9 +35,9 @@ _WATCHDOG_SECONDS = 20.0
 _NATIVE_PLAY_TIMEOUT = 5.0
 _NATIVE_QUERY_TIMEOUT = 2.0
 
-# Never probe these as HLS: fetch_master() reads the whole response body, so
-# probing a local/downloaded MKV/MP4 through the loopback URL pulls the entire
-# episode into memory and freezes the phone. Only real playlists are probed.
+# Never probe these as HLS: even a bounded prefix fetch is pointless for a
+# direct media file (and extensionless local files are still excluded by the
+# path/host checks in can_switch_quality). Only real playlists are probed.
 _NON_HLS_MEDIA_SUFFIXES = (
     ".mp4",
     ".mkv",
@@ -84,14 +86,65 @@ _orphan_tasks: set = set()
 
 
 def _short_variant_label(variant: dict) -> str:
-    """Compact chip label: '1280x720' → '720p', else bandwidth."""
-    resolution = variant.get("resolution") or ""
-    if "x" in resolution:
-        return f"{resolution.split('x')[-1]}p"
-    bandwidth = variant.get("bandwidth", 0)
-    if bandwidth >= 1_000_000:
-        return f"{bandwidth / 1_000_000:.0f}M"
-    return f"V{(variant.get('index') or 0) + 1}"
+    """Compact chip label: '1280x720' → '720p', else bitrate/index."""
+    resolution = str(variant.get("resolution") or "").strip()
+    match = re.search(r"(\d{3,4})\s*[xX\u00d7]\s*(\d{3,4})", resolution)
+    height = match.group(2) if match else ""
+    if not height and "x" in resolution.lower():
+        tail = resolution.lower().split("x")[-1].strip()
+        height = tail if tail.isdigit() else ""
+    if height:
+        label = f"{height}p"
+    else:
+        try:
+            bandwidth = int(variant.get("bandwidth") or 0)
+        except (TypeError, ValueError):
+            bandwidth = 0
+        if bandwidth >= 1_000_000:
+            label = f"{bandwidth / 1_000_000:.0f}M"
+        elif bandwidth > 0:
+            label = f"{round(bandwidth / 1000)}k"
+        else:
+            label = f"V{int(variant.get('index') or 0) + 1}"
+    return compact_label(label, 7)
+
+
+def _quality_variants_for_ui(variants: list[dict]) -> list[dict]:
+    """One best variant per resolution, highest first, original indices kept.
+
+    YouTube HLS masters list the same resolution more than once for different
+    audio groups/codecs; the original manifest index is preserved so proxy
+    pinning still addresses the right #EXT-X-STREAM-INF entry.
+    """
+    buckets: dict[str, dict] = {}
+    for variant in variants:
+        resolution = str(variant.get("resolution") or "").strip()
+        key = resolution or str(variant.get("label") or variant.get("index"))
+        current = buckets.get(key)
+        try:
+            bandwidth = int(variant.get("bandwidth") or 0)
+        except (TypeError, ValueError):
+            bandwidth = 0
+        try:
+            current_bandwidth = int((current or {}).get("bandwidth") or 0)
+        except (TypeError, ValueError):
+            current_bandwidth = 0
+        if current is None or bandwidth > current_bandwidth:
+            buckets[key] = variant
+
+    def _sort_key(variant: dict) -> tuple[int, int]:
+        resolution = str(variant.get("resolution") or "")
+        match = re.search(r"[xX\u00d7]\s*(\d{3,4})", resolution) or re.search(
+            r"(\d{3,4})", resolution
+        )
+        height = int(match.group(1)) if match else 0
+        try:
+            bandwidth = int(variant.get("bandwidth") or 0)
+        except (TypeError, ValueError):
+            bandwidth = 0
+        return height, bandwidth
+
+    return sorted(buckets.values(), key=_sort_key, reverse=True)
 
 
 def _android_activity_ref():
@@ -208,6 +261,7 @@ class ImmersivePlayer(ft.Stack):
         from_deep_link: bool = False,
         preferred_variant: int | None = None,
         source_id: str | None = None,
+        is_live: bool = False,
     ):
         super().__init__()
         self.resource = resource
@@ -218,6 +272,9 @@ class ImmersivePlayer(ft.Stack):
         self.ad_service = ad_service
         # Deep-link plays (ktv://) hide the in-player favorite star
         self.show_favorite_button = show_favorite
+        # Live streams (channels and flagged live links) never resume, save
+        # positions, show completion cards, or offer speed changes.
+        self.is_live = bool(is_live)
         self.expand = True
         # Separate subtitle tracks supplied with the stream plus embedded
         # tracks reported by the native player.
@@ -263,7 +320,11 @@ class ImmersivePlayer(ft.Stack):
 
         # Quality / audio-track switching (HLS proxy manifest pinning)
         self.hls_proxy = hls_proxy
+        # History/resume stays keyed by source_url; after a resolver swaps
+        # the playable resource (e.g. YouTube -> HLS manifest), the media URL
+        # used for probes and proxy pinning moves with it.
         self.source_url = source_url or resource
+        self._resolved_media_url = ""
         self.source_referer = source_referer
         self.source_headers = source_headers
         self.source_proxied = source_proxied
@@ -283,10 +344,12 @@ class ImmersivePlayer(ft.Stack):
         # _close_player_with_save) so a racing back-press doesn't skip the
         # position write — see AppController.view_pop.
         self._position_saved: bool = False
-        try:
-            entry = db_manager.get_history_entry_sync(self.source_url)
-        except Exception:
-            entry = None
+        entry = None
+        if not self.is_live:
+            try:
+                entry = db_manager.get_history_entry_sync(self.source_url)
+            except Exception:
+                entry = None
         if entry and entry.get("position") is not None:
             try:
                 saved_pos = float(entry["position"])
@@ -302,8 +365,8 @@ class ImmersivePlayer(ft.Stack):
                 self._initial_resume_position = None
 
         # The deep link's resume position wins over local history: the calling app
-        # is the authority for its own sessions.
-        if resume_position is not None:
+        # is the authority for its own sessions. Live streams never resume.
+        if resume_position is not None and not self.is_live:
             try:
                 explicit = float(resume_position)
             except (TypeError, ValueError):
@@ -441,11 +504,10 @@ class ImmersivePlayer(ft.Stack):
         # Speed control
         self._speed_idx = 2  # index of 1.0 in speeds list
         self._speeds = [0.25, 0.5, 1.0, 1.25, 1.5, 2.0]
-        # The rule is source-based, not metadata-based: speed is for
-        # everything EXCEPT channels. show_favorite is only true for
-        # channel plays, so local files, downloads and deep links all get
-        # the speed chip while live channels never do. No duration math.
-        self.speed_available = not show_favorite
+        # The rule is source-based, not metadata-based: speed is for VOD
+        # only. Channels (show_favorite) and flagged/detected live streams
+        # never get the speed chip; local files and VOD deep links do.
+        self.speed_available = not (show_favorite or self.is_live)
         self.speed_container = None
         self.speed_text = ft.Text(
             "1.0x",
@@ -598,8 +660,13 @@ class ImmersivePlayer(ft.Stack):
         ):
             self._subtitle_delay_task.cancel()
         self._subtitle_delay_task = None
-        # Save position if not already saved
-        if self.source_url and self._last_duration > 0 and self._last_position > 3:
+        # Save position if not already saved (VOD only).
+        if (
+            not self.is_live
+            and self.source_url
+            and self._last_duration > 0
+            and self._last_position > 3
+        ):
             pos_sec = self._last_position
             if pos_sec >= (self._last_duration - 5):
                 pos_sec = 0.0
@@ -1011,23 +1078,29 @@ class ImmersivePlayer(ft.Stack):
         title = getattr(track, "title", None)
         language = getattr(track, "language", None)
         codec = getattr(track, "codec", None)
-        if title and language and title.lower() != language.lower():
-            return f"{title} ({language})"
-        return title or language or codec or f"Track {getattr(track, 'id', '?')}"
+        if title and language and str(title).lower() != str(language).lower():
+            value = f"{title} ({language})"
+        else:
+            value = title or language or codec or f"Track {getattr(track, 'id', '?')}"
+        return compact_label(value, 14)
 
     @staticmethod
     def _video_track_label(track) -> str:
         height = getattr(track, "height", None)
         width = getattr(track, "width", None)
         if height:
-            return f"{height}p"
+            try:
+                return compact_label(f"{int(height)}p", 8)
+            except (TypeError, ValueError):
+                return compact_label(f"{height}", 8)
         if width and height:
-            return f"{width}x{height}"
-        return (
+            return compact_label(f"{width}x{height}", 8)
+        value = (
             getattr(track, "title", None)
             or getattr(track, "codec", None)
             or f"Track {getattr(track, 'id', '?')}"
         )
+        return compact_label(value, 8)
 
     # --- Subtitle sync (mpv sub-delay) ---
 
@@ -1151,7 +1224,7 @@ class ImmersivePlayer(ft.Stack):
         dur_sec = _duration_seconds(duration)
         if dur_sec <= 0:
             dur_sec = self._last_duration
-        if dur_sec > 0:
+        if not self.is_live and dur_sec > 0:
             self._last_duration = dur_sec
 
         if playing is None:
@@ -1178,7 +1251,7 @@ class ImmersivePlayer(ft.Stack):
         )
         if self._is_closing:
             return None
-        if dur_sec > 0 and pos_sec > 3:
+        if not self.is_live and dur_sec > 0 and pos_sec > 3:
             self._pending_seek = pos_sec
 
         # Detach the outgoing control so late events cannot mutate the new
@@ -1269,11 +1342,13 @@ class ImmersivePlayer(ft.Stack):
                 logger.info("YouTube resolved to direct stream")
                 self.resource = resolved
                 self._original_resource = resolved
-                # Probe quality/audio on the resolved manifest. source_url
-                # MUST stay the original URL: history entries (and their
-                # saved positions) are keyed by it — re-keying to the
-                # resolved manifest URL makes update_history_position a
-                # no-op, silently losing resume positions.
+                # Probe quality/audio on the resolved manifest instead of
+                # the YouTube page URL. source_url MUST stay the original
+                # URL: history entries (and their saved positions) are keyed
+                # by it — re-keying to the resolved manifest URL makes
+                # update_history_position a no-op, silently losing resume
+                # positions.
+                self._resolved_media_url = resolved
                 self.source_proxied = False
 
         if self._is_closing:
@@ -1386,7 +1461,7 @@ class ImmersivePlayer(ft.Stack):
             self._hide_overlay()
         if e and getattr(e, "data", None) is not None:
             seconds = self._event_seconds(e.data)
-            if seconds is not None:
+            if seconds is not None and not self.is_live:
                 self._last_duration = seconds
         self._check_and_trigger_seek()
 
@@ -1406,6 +1481,8 @@ class ImmersivePlayer(ft.Stack):
         the app mid-play or while minimized — none of the close paths run
         then, so without periodic checkpoints the resume position is lost
         (desktop survived only because its event loop outlives teardown)."""
+        if self.is_live:
+            return
         now = time.monotonic()
         if now - self._last_position_save < _POSITION_SAVE_INTERVAL:
             return
@@ -1447,7 +1524,11 @@ class ImmersivePlayer(ft.Stack):
     def _check_and_trigger_seek(self):
         # After media is ready / first tick, consume any pending one-shot seek target —
         # either the initial resume position loaded from history, or a position captured
-        # before a quality/audio swap.
+        # before a quality/audio swap. Live streams never seek on resume.
+        if self.is_live:
+            self._pending_seek = None
+            self._initial_resume_position = None
+            return
         target = getattr(self, "_pending_seek", None)
         if target is None:
             target = getattr(self, "_initial_resume_position", None)
@@ -1547,16 +1628,20 @@ class ImmersivePlayer(ft.Stack):
 
     # --- Quality / audio-track switching (HLS via proxy) ---
 
+    def _probe_source_url(self) -> str:
+        """URL used for HLS probing/pinning (resolved media URL after YouTube)."""
+        return self._resolved_media_url or self.source_url
+
     def _resource_url_for(self, variant: int | None, audio: str | None) -> str:
         """Rebuild the playback URL for a (variant, audio) pinning choice."""
         if (
             self.hls_proxy
-            and self.source_url
+            and self._probe_source_url()
             and (variant is not None or audio is not None or self.source_proxied)
         ):
             try:
                 return self.hls_proxy.get_proxy_url(
-                    self.source_url,
+                    self._probe_source_url(),
                     referer=self.source_referer,
                     headers=self.source_headers,
                     variant=variant,
@@ -1574,9 +1659,9 @@ class ImmersivePlayer(ft.Stack):
         loopback HLS URLs can be probed safely. Local/downloaded direct media
         and passthrough `/segment` URLs are still skipped by suffix/path.
         """
-        if not self.hls_proxy or not self.source_url:
+        if not self.hls_proxy or not self._probe_source_url():
             return False
-        parsed = urllib.parse.urlparse(self.source_url)
+        parsed = urllib.parse.urlparse(self._probe_source_url())
         if parsed.scheme not in ("http", "https"):
             return False
         path = parsed.path.lower()
@@ -1600,7 +1685,7 @@ class ImmersivePlayer(ft.Stack):
         try:
             variants = await asyncio.wait_for(
                 self.hls_proxy.fetch_variants(
-                    self.source_url,
+                    self._probe_source_url(),
                     headers=self.source_headers,
                     referer=self.source_referer,
                 ),
@@ -1609,12 +1694,19 @@ class ImmersivePlayer(ft.Stack):
         except Exception:
             variants = []
         if variants:
+            if is_youtube_url(self.source_url):
+                variants = _quality_variants_for_ui(variants)
             self._variants_cache = variants
             return variants
         return []
 
     async def list_audio_tracks(self, *, refresh: bool = False) -> list[dict]:
         """External HLS audio renditions (cached when non-empty)."""
+        # YouTube's HLS manifest carries audio renditions named "Default"
+        # per audio codec group; variants already select the right group,
+        # so a separate audio dropdown would only show duplicate labels.
+        if is_youtube_url(self.source_url):
+            return []
         if not refresh and self._audio_tracks_cache:
             return self._audio_tracks_cache
         if not self.can_switch_quality:
@@ -1622,7 +1714,7 @@ class ImmersivePlayer(ft.Stack):
         try:
             tracks = await asyncio.wait_for(
                 self.hls_proxy.fetch_audio_tracks(
-                    self.source_url,
+                    self._probe_source_url(),
                     headers=self.source_headers,
                     referer=self.source_referer,
                 ),
@@ -1643,34 +1735,37 @@ class ImmersivePlayer(ft.Stack):
         new_url = self._resource_url_for(self._current_variant, self._current_audio)
         position = None
         duration = None
-        try:
-            pos_task = asyncio.create_task(self.video.get_current_position())
-            position = await asyncio.wait_for(pos_task, timeout=0.8)
-        except Exception:
-            pass
-        try:
-            dur_task = asyncio.create_task(self.video.get_duration())
-            duration = await asyncio.wait_for(dur_task, timeout=0.8)
-        except Exception:
-            pass
-
-        pos_sec = (
-            position.in_seconds
-            if (position and position.in_seconds > 0)
-            else self._last_position
-        )
-        dur_sec = (
-            duration.in_seconds
-            if (duration and duration.in_seconds > 0)
-            else self._last_duration
-        )
-        if dur_sec > 0:
-            self._last_duration = dur_sec
+        pos_sec = 0.0
+        dur_sec = 0.0
+        if not self.is_live:
+            try:
+                pos_task = asyncio.create_task(self.video.get_current_position())
+                position = await asyncio.wait_for(pos_task, timeout=0.8)
+            except Exception:
+                pass
+            try:
+                dur_task = asyncio.create_task(self.video.get_duration())
+                duration = await asyncio.wait_for(dur_task, timeout=0.8)
+            except Exception:
+                pass
+            pos_sec = (
+                position.in_seconds
+                if (position and position.in_seconds > 0)
+                else self._last_position
+            )
+            dur_sec = (
+                duration.in_seconds
+                if (duration and duration.in_seconds > 0)
+                else self._last_duration
+            )
+            if dur_sec > 0:
+                self._last_duration = dur_sec
 
         self.resource = new_url
         self._show_progress(message)
-        # Restore position for finite streams (VOD duration > 0)
-        if dur_sec > 0 and pos_sec > 3:
+        # Restore position for finite VOD streams only; live streams stay at
+        # the live edge and never show a resume seek after quality switches.
+        if not self.is_live and dur_sec > 0 and pos_sec > 3:
             self._pending_seek = pos_sec
 
         try:
@@ -1722,7 +1817,7 @@ class ImmersivePlayer(ft.Stack):
             text.value = (
                 _short_variant_label(current)
                 if current
-                else f"V{self._current_variant + 1}"
+                else compact_label(f"V{self._current_variant + 1}", 7)
             )
         else:
             selected_video = next(
@@ -1744,7 +1839,7 @@ class ImmersivePlayer(ft.Stack):
         if not text or not btn:
             return
         if self._current_audio is not None:
-            text.value = self._current_audio
+            text.value = compact_label(self._current_audio, 14)
         else:
             selected = next(
                 (t for t in self._native_audio_tracks if getattr(t, "selected", False)),
@@ -1757,11 +1852,15 @@ class ImmersivePlayer(ft.Stack):
             pass
 
     def _apply_probed_stream_options(self) -> None:
-        """Reveal quality/audio picker chips from probed HLS/native tracks."""
+        """Reveal quality/audio chips from probed HLS/native tracks."""
         variants = self._variants_cache or []
         tracks = self._audio_tracks_cache or []
-        has_quality = len(variants) > 1 or len(self._native_video_tracks) > 1
-        has_audio = len(tracks) >= 2 or len(self._native_audio_tracks) >= 2
+        # Show the chip whenever any quality choice is known, including a
+        # single discovered track (label shows Auto / 360p / 720p).
+        has_quality = bool(variants) or bool(self._native_video_tracks)
+        # One external audio rendition plus the manifest default is already
+        # a choice; native audio needs at least two tracks.
+        has_audio = bool(tracks) or len(self._native_audio_tracks) >= 2
         q_btn = getattr(self, "quality_btn", None)
         q_row = getattr(self, "quality_row", None)
         if q_btn is not None and q_row is not None:
@@ -1824,6 +1923,8 @@ class ImmersivePlayer(ft.Stack):
             if variants:
                 await self.list_audio_tracks(refresh=refresh)
         await self._refresh_native_tracks()
+        if not self.is_live:
+            await self._detect_live_stream()
         if self._is_closing:
             return
         self._apply_probed_stream_options()
@@ -1838,15 +1939,43 @@ class ImmersivePlayer(ft.Stack):
             self._preferred_variant_applied = True
             await self.apply_variant(pref)
 
-    async def _open_quality_picker(self) -> None:
-        """Open the unified quality/audio picker from a bottom-bar chip."""
-        from components.player.handlers import open_quality_picker
+    def _mark_live(self) -> None:
+        """Switch a running player into live-stream mode (no resume/speed)."""
+        if self.is_live:
+            return
+        self.is_live = True
+        self._initial_resume_position = None
+        self._pending_seek = None
+        self._last_duration = 0.0
+        self.speed_available = False
+        speed_container = getattr(self, "speed_container", None)
+        if speed_container is not None:
+            try:
+                speed_container.visible = False
+                speed_container.update()
+            except Exception:
+                pass
 
-        await open_quality_picker(self)
-
-    async def open_quality_picker(self) -> None:
-        """Open the unified quality/audio picker."""
-        await self._open_quality_picker()
+    async def _detect_live_stream(self) -> None:
+        """Classify an unknown HLS source as live from its manifest."""
+        if self.is_live or not self.hls_proxy or not self._probe_source_url():
+            return
+        detect = getattr(self.hls_proxy, "detect_live", None)
+        if not callable(detect):
+            return
+        try:
+            live = await asyncio.wait_for(
+                detect(
+                    self._probe_source_url(),
+                    headers=self.source_headers,
+                    referer=self.source_referer,
+                ),
+                timeout=8.0,
+            )
+        except Exception:
+            live = None
+        if live is True and not self._is_closing:
+            self._mark_live()
 
     async def enter_pip(self) -> bool:
         """Enter Android Picture-in-Picture now (button action)."""
@@ -1948,7 +2077,7 @@ class ImmersivePlayer(ft.Stack):
     async def _save_current_position(self) -> None:
         """Capture and save playback position on player close for VOD streams."""
         try:
-            if not self.video or not self.source_url:
+            if self.is_live or not self.video or not self.source_url:
                 return
             pos = None
             dur = None
@@ -1984,7 +2113,7 @@ class ImmersivePlayer(ft.Stack):
             logger.debug("Saving playback position failed: %s", ex)
 
     def _is_vod_complete(self) -> bool:
-        return self._last_duration > 0
+        return not self.is_live and self._last_duration > 0
 
     def _show_completion_overlay(self) -> None:
         """Show the end-of-VOD card (replay/back + native ad when eligible)."""
@@ -2058,6 +2187,14 @@ class ImmersivePlayer(ft.Stack):
             return
         # Video finished — nothing is playing, so PiP auto-enter is disarmed.
         self._disarm_auto_pip()
+        from components.player.handlers import handle_stream_complete
+
+        if self.is_live:
+            # A live playlist can report a sliding-window duration; it is
+            # still live and must reconnect, never show VOD completion or
+            # overwrite a saved position.
+            handle_stream_complete(self, e)
+            return
         if self.source_url:
             with contextlib.suppress(Exception):
                 loop = asyncio.get_running_loop()
@@ -2081,8 +2218,6 @@ class ImmersivePlayer(ft.Stack):
             self._show_completion_overlay()
             self._start_completion_ad()
             return
-        from components.player.handlers import handle_stream_complete
-
         handle_stream_complete(self, e)
 
     # --- Close ---

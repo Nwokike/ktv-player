@@ -32,12 +32,11 @@ async def request_storage_permission(page: ft.Page) -> bool:
             PermissionStatus,
         )
 
-        ph = getattr(page, "permission_handler", None)
-        if ph is None:
-            ph = PermissionHandler()
-            if hasattr(page, "services"):
-                page.services.append(ph)
-            page.permission_handler = ph
+        from core.shared_services import get_shared
+
+        # Flet 1.2 auto-registers services; keep one strong reference on the
+        # page instead of the removed manual page.services list.
+        ph = get_shared(page, "permission_handler", PermissionHandler)
 
         # Android 13+ strict Media permission
         try:

@@ -197,7 +197,7 @@ def HomeScreen() -> Control:
 
     ft.use_effect(lambda: liveliness_cache.set_on_change(_on_liveliness_change), [])
 
-    logger.info(
+    logger.debug(
         "Rendered HomeScreen (total_channels=%d, visible_filtered=%d)",
         len(state.channels),
         len(visible),

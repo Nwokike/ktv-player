@@ -123,20 +123,26 @@ def test_recently_watched_card_on_click_fires_on_play():
 # --- VideoCard ---
 
 
-def test_video_card_is_a_filled_button():
+def test_video_card_contains_a_focusable_filled_button():
     video = LocalVideo(name="test.mp4", path="/path/test.mp4", size=1024)
     card = VideoCard(video=video, on_play=lambda p: None)
-    assert isinstance(card, ft.FilledButton), (
-        f"VideoCard must return a FilledButton; got {type(card).__name__}"
-    )
+    # The menu is a Stack sibling like the house episode cards; the play
+    # frame inside remains a focusable FilledButton for D-pad navigation.
+    assert isinstance(card, ft.Stack)
+    buttons = list(walk_buttons(card))
+    assert buttons and isinstance(buttons[0], ft.FilledButton)
 
 
-def test_video_card_preserves_height_and_radius():
+def test_video_card_full_bleed_landscape_frame():
     video = LocalVideo(name="t.mp4", path="/p/t.mp4", size=10)
     card = VideoCard(video=video, on_play=lambda p: None)
-    assert card.height == 140
-    assert card.style is not None
-    shape = card.style.shape
+    frame = next(iter(walk_buttons(card)))
+    assert frame.height is None
+    assert isinstance(frame.content, ft.Container)
+    assert frame.content.aspect_ratio == 1.67
+    assert frame.content.clip_behavior == ft.ClipBehavior.ANTI_ALIAS
+    assert frame.style is not None
+    shape = frame.style.shape
     resolved = shape if not hasattr(shape, "default") else shape.default
     if hasattr(resolved, "radius"):
         assert resolved.radius == 16
@@ -146,5 +152,5 @@ def test_video_card_on_click_fires_on_play_with_path():
     fired = []
     video = LocalVideo(name="t.mp4", path="/p/t.mp4", size=10)
     card = VideoCard(video=video, on_play=lambda p: fired.append(p))
-    card.on_click(None)
+    next(iter(walk_buttons(card))).on_click(None)
     assert fired == ["/p/t.mp4"]

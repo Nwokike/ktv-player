@@ -91,6 +91,29 @@ def parse_hls_variants(content: str) -> list[dict]:
     return variants
 
 
+def classify_hls_live(text: str | None, truncated: bool = False) -> bool | None:
+    """Return True for live media playlists, False for VOD, None when unknown.
+
+    A master playlist (``#EXT-X-STREAM-INF``) is ambiguous until one variant
+    media playlist is inspected. A truncated prefix without an explicit
+    playlist type cannot prove the absence of ``#EXT-X-ENDLIST``.
+    """
+    if not text or "#EXTM3U" not in text[:8192]:
+        return None
+    upper = text.upper()
+    if "#EXT-X-ENDLIST" in upper or "#EXT-X-PLAYLIST-TYPE:VOD" in upper:
+        return False
+    if "#EXT-X-PLAYLIST-TYPE:EVENT" in upper:
+        return True
+    if "#EXT-X-STREAM-INF" in upper:
+        return None
+    if truncated:
+        return None
+    if "#EXTINF" in upper or "#EXT-X-TARGETDURATION" in upper:
+        return True
+    return None
+
+
 def parse_hls_audio_tracks(content: str) -> list[dict]:
     """Parse a master playlist's external #EXT-X-MEDIA TYPE=AUDIO renditions.
 
@@ -232,6 +255,37 @@ class HLSProxy:
         upstream.update(headers or {})
         return upstream
 
+    async def _fetch_manifest_prefix(
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+    ) -> tuple[str | None, bool]:
+        """Stream a bounded playlist prefix; return (text, truncated)."""
+        if not self._http_client:
+            return None, False
+        merged = self._upstream_headers(referer, headers)
+        limit = 131_072
+        try:
+            stream = self._http_client.stream("GET", target_url, headers=merged)
+            async with stream as resp:
+                if resp.status_code != 200:
+                    return None, False
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= limit:
+                        break
+            text = b"".join(chunks).decode("utf-8", errors="ignore")
+            if "#EXTM3U" not in text[:8192]:
+                return None, False
+            return text, total >= limit
+        except Exception as ex:
+            logger.debug("fetch_master failed for %s: %s", target_url, ex)
+            return None, False
+
     async def fetch_master(
         self,
         target_url: str,
@@ -245,29 +299,90 @@ class HLSProxy:
         URLs be probed safely without pulling a whole MKV into memory.
         Returns the text, or None when the body is not an HLS playlist.
         """
+        text, _truncated = await self._fetch_manifest_prefix(
+            target_url, headers, referer
+        )
+        return text
+
+    async def _fetch_manifest_tail(
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+    ) -> str | None:
+        """Read only the final few KB of a playlist via a bounded Range request.
+
+        Used when a media playlist is too large for the prefix to contain its
+        trailing ``#EXT-X-ENDLIST``. If the server ignores Range on a large
+        response, returns None instead of downloading the whole body.
+        """
         if not self._http_client:
             return None
         merged = self._upstream_headers(referer, headers)
-        limit = 131_072
+        merged["Range"] = "bytes=-4096"
         try:
-            stream = self._http_client.stream("GET", target_url, headers=merged)
-            async with stream as resp:
-                if resp.status_code != 200:
-                    return None
+            async with self._http_client.stream(
+                "GET", target_url, headers=merged
+            ) as resp:
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.aiter_bytes():
                     chunks.append(chunk)
                     total += len(chunk)
-                    if total >= limit:
+                    if total > 4096:
                         break
-            text = b"".join(chunks).decode("utf-8", errors="ignore")
-            if "#EXTM3U" not in text[:8192]:
-                return None
-            return text
+                data = b"".join(chunks)
+                if resp.status_code == 206:
+                    return data[-4096:].decode("utf-8", errors="ignore")
+                if resp.status_code == 200 and len(data) <= 4096:
+                    return data.decode("utf-8", errors="ignore")
         except Exception as ex:
-            logger.debug("fetch_master failed for %s: %s", target_url, ex)
+            logger.debug("manifest tail fetch failed for %s: %s", target_url, ex)
         return None
+
+    @staticmethod
+    def _classify_tail(tail: str | None) -> bool | None:
+        if not tail:
+            return None
+        upper = tail.upper()
+        if "#EXT-X-ENDLIST" in upper or "#EXT-X-PLAYLIST-TYPE:VOD" in upper:
+            return False
+        if "#EXTINF" in upper or "#EXT-X-MEDIA-SEQUENCE" in upper:
+            return True
+        return None
+
+    async def detect_live(
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+    ) -> bool | None:
+        """Classify an HLS source as live (True), VOD (False), or unknown."""
+        text, truncated = await self._fetch_manifest_prefix(
+            target_url, headers, referer
+        )
+        if not text:
+            return None
+        # Master playlist: inspect one variant media playlist to see whether
+        # it ends (VOD) or is an open sliding window (live).
+        if "#EXT-X-STREAM-INF" in text.upper():
+            variants = parse_hls_variants(text)
+            if not variants:
+                return None
+            child_url = urllib.parse.urljoin(target_url, variants[0]["uri"])
+            child_text, child_truncated = await self._fetch_manifest_prefix(
+                child_url, headers, referer
+            )
+            status = classify_hls_live(child_text, child_truncated)
+            if status is None and child_truncated:
+                tail = await self._fetch_manifest_tail(child_url, headers, referer)
+                status = self._classify_tail(tail)
+            return status
+        status = classify_hls_live(text, truncated)
+        if status is None and truncated:
+            tail = await self._fetch_manifest_tail(target_url, headers, referer)
+            status = self._classify_tail(tail)
+        return status
 
     async def fetch_variants(
         self,

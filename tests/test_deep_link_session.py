@@ -41,4 +41,12 @@ def test_parse_playback_extras_is_additive_for_legacy_links():
         "session": None,
         "variant": None,
         "source_id": None,
+        "live": False,
     }
+
+
+def test_parse_playback_extras_live_flag():
+    assert parse_playback_extras("ktv://play?live=1")["live"] is True
+    assert parse_playback_extras("ktv://play?live=true")["live"] is True
+    assert parse_playback_extras("ktv://play?is_live=1")["live"] is True
+    assert parse_playback_extras("ktv://play?live=0")["live"] is False

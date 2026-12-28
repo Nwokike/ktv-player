@@ -329,178 +329,150 @@ async def pick_subtitles(player_inst):
         logger.warning("Failed to show subtitle options dialog: %s", ex)
 
 
-async def open_quality_picker(player_inst):
-    """Quality / Audio picker opened from the bottom-bar chips.
+def _list_attr(obj, name: str) -> list:
+    """Read a list-valued player cache without trusting Mock truthiness."""
+    value = getattr(obj, name, None)
+    return list(value) if isinstance(value, (list, tuple)) else []
 
-    Shows HLS manifest variants + native video/audio tracks (flet-video 1.2)
-    and tricks the stream options only when the caches are empty.
-    """
-    from core.theme import AppColors
 
-    probe = getattr(player_inst, "_probe_stream_options", None)
-    if callable(probe):
-        try:
-            await probe(refresh=True)
-        except Exception:
-            pass
-    variants = await player_inst.list_variants() or []
-    hls_audio = await player_inst.list_audio_tracks() or [] if variants else []
-    native_video = list(getattr(player_inst, "_native_video_tracks", None) or [])
-    native_audio = list(getattr(player_inst, "_native_audio_tracks", None) or [])
-    if (
-        not variants
-        and not hls_audio
-        and len(native_video) <= 1
-        and len(native_audio) <= 1
-    ):
-        return
+def _quality_choice_state(player_inst, variants, native_video):
+    """Build (DropdownOption list, selected key) for HLS + native video tracks."""
+    from core.utils import compact_label
 
-    def _close_dialog(e=None):
-        try:
-            dialog.open = False
-            player_inst.page.update()
-        except Exception:
-            pass
-
-    def _pick_quality(index):
-        _close_dialog()
-        player_inst.page.run_task(player_inst.apply_variant, index)
-
-    def _pick_native_video(track_id):
-        _close_dialog()
-        player_inst.page.run_task(player_inst.apply_native_video_track, track_id)
-
-    def _pick_audio(name):
-        _close_dialog()
-        player_inst.page.run_task(player_inst.apply_audio, name)
-
-    def _pick_native_audio(track_id):
-        _close_dialog()
-        player_inst.page.run_task(player_inst.apply_native_audio_track, track_id)
-
-    def _check(active: bool):
-        return (
-            ft.Icon(ft.Icons.CHECK_ROUNDED, color=AppColors.PRIMARY, size=18)
-            if active
-            else None
-        )
-
-    rows: list[ft.Control] = []
-    if variants or len(native_video) > 1:
-        rows.append(
-            ft.Text(
-                "Video Quality",
-                size=12,
-                weight=ft.FontWeight.W_600,
-                color=AppColors.PRIMARY,
+    options: list[ft.DropdownOption] = []
+    if variants:
+        options.append(ft.DropdownOption(key="auto", text="Auto (Adaptive)"))
+        for v in variants:
+            idx = v.get("index")
+            if idx is None:
+                continue
+            label = v.get("label") or v.get("resolution") or f"Quality {idx + 1}"
+            options.append(
+                ft.DropdownOption(key=f"hls:{idx}", text=compact_label(label, 28))
+            )
+    label_for = getattr(player_inst, "_video_track_label", None)
+    for track in native_video:
+        tid = getattr(track, "id", None)
+        if not tid:
+            continue
+        label = (
+            label_for(track)
+            if callable(label_for)
+            else (
+                f"{track.height}p"
+                if getattr(track, "height", None)
+                else getattr(track, "title", None) or str(tid)
             )
         )
-        if variants:
-            selected_video = next(
-                (t for t in native_video if getattr(t, "selected", False)), None
-            )
-            rows.append(
-                ft.ListTile(
-                    leading=ft.Icon(ft.Icons.AUTO_AWESOME, size=20),
-                    title=ft.Text("Auto", size=14),
-                    subtitle=ft.Text("Adaptive (let the stream decide)", size=11),
-                    trailing=_check(
-                        player_inst._current_variant is None and selected_video is None
-                    ),
-                    on_click=lambda e: _pick_quality(None),
-                )
-            )
-            rows.extend(
-                ft.ListTile(
-                    dense=True,
-                    title=ft.Text(v["label"], size=14),
-                    trailing=_check(player_inst._current_variant == v["index"]),
-                    on_click=lambda e, idx=v["index"]: _pick_quality(idx),
-                )
-                for v in variants
-            )
-        rows.extend(
-            ft.ListTile(
-                dense=True,
-                title=ft.Text(
-                    player_inst._video_track_label(t)
-                    if hasattr(player_inst, "_video_track_label")
-                    else f"{getattr(t, 'height', None) or getattr(t, 'title', None) or t.id}",
-                    size=14,
-                ),
-                trailing=_check(bool(getattr(t, "selected", False))),
-                on_click=lambda e, tid=t.id: _pick_native_video(tid),
-            )
-            for t in native_video
+        options.append(
+            ft.DropdownOption(key=f"native:{tid}", text=compact_label(label, 16))
         )
-
-    if hls_audio or len(native_audio) > 1:
-        if rows:
-            rows.append(ft.Divider())
-        rows.append(
-            ft.Text(
-                "Audio Track",
-                size=12,
-                weight=ft.FontWeight.W_600,
-                color=AppColors.PRIMARY,
-            )
-        )
-        if hls_audio:
-            rows.append(
-                ft.ListTile(
-                    dense=True,
-                    title=ft.Text("Default", size=14),
-                    trailing=_check(player_inst._current_audio is None),
-                    on_click=lambda e: _pick_audio(None),
-                )
-            )
-            rows.extend(
-                ft.ListTile(
-                    dense=True,
-                    title=ft.Text(
-                        t["name"]
-                        + (f" ({t['language']})" if t.get("language") else ""),
-                        size=14,
-                    ),
-                    trailing=_check(player_inst._current_audio == t["name"]),
-                    on_click=lambda e, n=t["name"]: _pick_audio(n),
-                )
-                for t in hls_audio
-            )
-        rows.extend(
-            ft.ListTile(
-                dense=True,
-                title=ft.Text(
-                    player_inst._short_track_label(t)
-                    if hasattr(player_inst, "_short_track_label")
-                    else str(getattr(t, "id", t)),
-                    size=14,
-                ),
-                trailing=_check(bool(getattr(t, "selected", False))),
-                on_click=lambda e, tid=t.id: _pick_native_audio(tid),
-            )
-            for t in native_audio
-        )
-
-    dialog = ft.AlertDialog(
-        title=ft.Text("Quality", size=15, weight=ft.FontWeight.W_700),
-        content_padding=ft.Padding(0, 8, 0, 0),
-        inset_padding=ft.Padding(20, 24, 20, 16),
-        content=ft.Container(
-            content=ft.Column(
-                controls=rows, tight=True, spacing=2, scroll=ft.ScrollMode.AUTO
-            ),
-            width=280,
-            height=min(420, 52 * (len(rows) + 1)),
-        ),
-        actions=[ft.TextButton("Cancel", on_click=_close_dialog)],
-        actions_alignment=ft.MainAxisAlignment.END,
+    if not options:
+        return options, None
+    keys = {o.key for o in options}
+    current_variant = getattr(player_inst, "_current_variant", None)
+    if current_variant is not None and f"hls:{current_variant}" in keys:
+        return options, f"hls:{current_variant}"
+    selected_native = next(
+        (t for t in native_video if getattr(t, "selected", False)), None
     )
+    if (
+        selected_native is not None
+        and f"native:{getattr(selected_native, 'id', '')}" in keys
+    ):
+        return options, f"native:{selected_native.id}"
+    if variants:
+        return options, "auto"
+    first_id = getattr(native_video[0], "id", None)
+    if first_id:
+        return options, f"native:{first_id}"
+    return options, None
 
-    try:
-        player_inst.page.show_dialog(dialog)
-    except Exception as ex:
-        logger.warning("Failed to show quality picker: %s", ex)
+
+def _audio_choice_state(player_inst, hls_audio, native_audio):
+    """Build (DropdownOption list, selected key) for HLS + native audio tracks."""
+    from core.utils import compact_label
+
+    options: list[ft.DropdownOption] = []
+    if hls_audio:
+        options.append(ft.DropdownOption(key="default", text="Default"))
+        seen_hls: set[str] = set()
+        for track in hls_audio:
+            name = track.get("name") or track.get("language")
+            if not name or name in seen_hls:
+                continue
+            seen_hls.add(name)
+            language = track.get("language")
+            label = (
+                f"{name} ({language})"
+                if language and str(language).lower() != str(name).lower()
+                else str(name)
+            )
+            options.append(
+                ft.DropdownOption(key=f"hls:{name}", text=compact_label(label, 24))
+            )
+    label_for = getattr(player_inst, "_short_track_label", None)
+    for track in native_audio:
+        tid = getattr(track, "id", None)
+        if not tid:
+            continue
+        label = (
+            label_for(track)
+            if callable(label_for)
+            else (
+                getattr(track, "title", None)
+                or getattr(track, "language", None)
+                or getattr(track, "codec", None)
+                or str(tid)
+            )
+        )
+        options.append(
+            ft.DropdownOption(key=f"native:{tid}", text=compact_label(label, 24))
+        )
+    if not options:
+        return options, None
+    keys = {o.key for o in options}
+    current_audio = getattr(player_inst, "_current_audio", None)
+    if current_audio is not None and f"hls:{current_audio}" in keys:
+        return options, f"hls:{current_audio}"
+    selected_native = next(
+        (t for t in native_audio if getattr(t, "selected", False)), None
+    )
+    if (
+        selected_native is not None
+        and f"native:{getattr(selected_native, 'id', '')}" in keys
+    ):
+        return options, f"native:{selected_native.id}"
+    if hls_audio:
+        return options, "default"
+    first_id = getattr(native_audio[0], "id", None)
+    if first_id:
+        return options, f"native:{first_id}"
+    return options, None
+
+
+def _on_quality_select(player_inst, e) -> None:
+    value = e.control.value or ""
+    if value == "auto":
+        player_inst.page.run_task(player_inst.apply_variant, None)
+    elif value.startswith("hls:"):
+        try:
+            index = int(value[4:])
+        except ValueError:
+            return
+        player_inst.page.run_task(player_inst.apply_variant, index)
+    elif value.startswith("native:"):
+        player_inst.page.run_task(player_inst.apply_native_video_track, value[7:])
+
+
+def _on_audio_select(player_inst, e) -> None:
+    value = e.control.value or ""
+    if value == "default":
+        player_inst.page.run_task(player_inst.apply_audio, None)
+    elif value.startswith("hls:"):
+        player_inst.page.run_task(player_inst.apply_audio, value[4:])
+    elif value.startswith("native:"):
+        player_inst.page.run_task(player_inst.apply_native_audio_track, value[7:])
 
 
 async def open_player_settings(player_inst):
@@ -528,27 +500,30 @@ async def open_player_settings(player_inst):
                 pass
 
     # --- Stream (Quality & Audio) ---
-    # Restored to Settings: it is the reliable, always-reachable surface for
-    # quality/audio switching. The in-controls chip is gated behind a probe
-    # and was not reliably visible, so quality/audio now live here (and the
-    # chip, when visible, opens the same options). Populated from the already
-    # probed caches and refreshed in the background so the dialog opens
-    # instantly instead of blocking on a manifest fetch.
+    # The same dialog is opened by the settings button and by the in-player
+    # quality/audio chips. Options merge HLS variants/renditions with the
+    # native flet-video tracks so every source (links, channels, YouTube,
+    # local files) uses one consistent picker.
     if not hasattr(player_inst, "_current_variant"):
         player_inst._current_variant = None
     if not hasattr(player_inst, "_current_audio"):
         player_inst._current_audio = None
 
-    has_variants = (
-        getattr(player_inst, "_variants_cache", None) is not None
-        and len(player_inst._variants_cache) > 1
-    )
-    has_audio = (
-        getattr(player_inst, "_audio_tracks_cache", None) is not None
-        and len(player_inst._audio_tracks_cache) >= 2
-    )
-    devices = list(getattr(player_inst, "_audio_devices", None) or [])
+    variants = _list_attr(player_inst, "_variants_cache")
+    audio_tracks = _list_attr(player_inst, "_audio_tracks_cache")
+    native_video = _list_attr(player_inst, "_native_video_tracks")
+    native_audio = _list_attr(player_inst, "_native_audio_tracks")
+    devices = _list_attr(player_inst, "_audio_devices")
+    has_variants = bool(variants or native_video)
+    has_audio = bool(audio_tracks) or len(native_audio) >= 2
     has_outputs = len(devices) > 1
+
+    quality_options, quality_value = _quality_choice_state(
+        player_inst, variants, native_video
+    )
+    audio_options, audio_value = _audio_choice_state(
+        player_inst, audio_tracks, native_audio
+    )
 
     stream_header = ft.Text(
         "Stream (Quality & Audio)",
@@ -561,53 +536,19 @@ async def open_player_settings(player_inst):
 
     quality_dd = ft.Dropdown(
         label="Quality",
-        value=(
-            "auto"
-            if player_inst._current_variant is None
-            else str(player_inst._current_variant)
-        ),
-        options=(
-            [ft.DropdownOption(key="auto", text="Auto (Adaptive)")]
-            + [
-                ft.DropdownOption(key=str(v["index"]), text=v["label"])
-                for v in (getattr(player_inst, "_variants_cache", []) or [])
-            ]
-            if has_variants
-            else [ft.DropdownOption(key="auto", text="Auto (Adaptive)")]
-        ),
+        value=quality_value,
+        options=quality_options,
         width=240,
         visible=has_variants,
-        on_select=lambda e: player_inst.page.run_task(
-            player_inst.apply_variant,
-            None if e.control.value == "auto" else int(e.control.value),
-        ),
+        on_select=lambda e: _on_quality_select(player_inst, e),
     )
     audio_dd = ft.Dropdown(
         label="Audio Track",
-        value=(
-            "default"
-            if player_inst._current_audio is None
-            else player_inst._current_audio
-        ),
-        options=(
-            [ft.DropdownOption(key="default", text="Default")]
-            + [
-                ft.DropdownOption(
-                    key=t["name"],
-                    text=t["name"]
-                    + (f" ({t['language']})" if t.get("language") else ""),
-                )
-                for t in (getattr(player_inst, "_audio_tracks_cache", []) or [])
-            ]
-            if has_audio
-            else [ft.DropdownOption(key="default", text="Default")]
-        ),
+        value=audio_value,
+        options=audio_options,
         width=240,
         visible=has_audio,
-        on_select=lambda e: player_inst.page.run_task(
-            player_inst.apply_audio,
-            None if e.control.value == "default" else e.control.value,
-        ),
+        on_select=lambda e: _on_audio_select(player_inst, e),
     )
     selected_device = next(
         (getattr(d, "name", "") for d in devices if getattr(d, "selected", False)),
@@ -633,11 +574,19 @@ async def open_player_settings(player_inst):
 
     async def _refresh_stream_options():
         try:
-            variants = await player_inst.list_variants(refresh=True) or []
-            tracks = (
-                await player_inst.list_audio_tracks(refresh=True) or []
-                if variants
+            variants_fresh = await player_inst.list_variants(refresh=True) or []
+            variants_fresh = (
+                list(variants_fresh)
+                if isinstance(variants_fresh, (list, tuple))
                 else []
+            )
+            tracks_fresh = (
+                await player_inst.list_audio_tracks(refresh=True) or []
+                if variants_fresh
+                else []
+            )
+            tracks_fresh = (
+                list(tracks_fresh) if isinstance(tracks_fresh, (list, tuple)) else []
             )
         except Exception:
             return
@@ -647,38 +596,24 @@ async def open_player_settings(player_inst):
                 await refresh_native()
             except Exception:
                 pass
-        has_q = len(variants) > 1
-        has_a = len(tracks) >= 2
-        devs = list(getattr(player_inst, "_audio_devices", None) or [])
+        native_video_fresh = _list_attr(player_inst, "_native_video_tracks")
+        native_audio_fresh = _list_attr(player_inst, "_native_audio_tracks")
+        devs = _list_attr(player_inst, "_audio_devices")
+        has_q = bool(variants_fresh or native_video_fresh)
+        has_a = bool(tracks_fresh) or len(native_audio_fresh) >= 2
         has_out = len(devs) > 1
+        q_options, q_value = _quality_choice_state(
+            player_inst, variants_fresh, native_video_fresh
+        )
+        a_options, a_value = _audio_choice_state(
+            player_inst, tracks_fresh, native_audio_fresh
+        )
         quality_dd.visible = has_q
-        if has_q:
-            quality_dd.options = [
-                ft.DropdownOption(key="auto", text="Auto (Adaptive)")
-            ] + [
-                ft.DropdownOption(key=str(v["index"]), text=v["label"])
-                for v in variants
-            ]
-            quality_dd.value = (
-                "auto"
-                if player_inst._current_variant is None
-                else str(player_inst._current_variant)
-            )
+        quality_dd.options = q_options
+        quality_dd.value = q_value
         audio_dd.visible = has_a
-        if has_a:
-            audio_dd.options = [ft.DropdownOption(key="default", text="Default")] + [
-                ft.DropdownOption(
-                    key=t["name"],
-                    text=t["name"]
-                    + (f" ({t['language']})" if t.get("language") else ""),
-                )
-                for t in tracks
-            ]
-            audio_dd.value = (
-                "default"
-                if player_inst._current_audio is None
-                else player_inst._current_audio
-            )
+        audio_dd.options = a_options
+        audio_dd.value = a_value
         output_dd.visible = has_out
         if has_out:
             output_dd.options = [
@@ -791,11 +726,14 @@ async def open_player_settings(player_inst):
 
 def handle_stream_complete(player_inst, e: ft.ControlEvent):
     """Handle stream completion / reconnection logic."""
-    # Finite VOD streams that reach the end should not reconnect
+    # Finite VOD streams that reach the end should not reconnect. Live
+    # streams can report a sliding-window duration that looks like the
+    # video just ended — they always reconnect.
     dur = getattr(player_inst, "_last_duration", 0.0)
     pos = getattr(player_inst, "_last_position", 0.0)
     if (
-        isinstance(dur, (int, float))
+        not getattr(player_inst, "is_live", False)
+        and isinstance(dur, (int, float))
         and isinstance(pos, (int, float))
         and dur > 0
         and pos >= max(0.0, dur - 5.0)

@@ -54,6 +54,8 @@ class LocalVideo:
     path: str
     size: int = 0
     duration: str = ""
+    width: int = 0
+    height: int = 0
     modified: float = 0.0
     thumbnail: str = ""
     content_uri: str = ""
@@ -224,8 +226,13 @@ def scan_videos(
         )
         if existing is None:
             folder_map[folder_key].videos.append(vid)
-        elif vid.content_uri and not existing.content_uri:
-            existing.content_uri = vid.content_uri
+        else:
+            if vid.content_uri and not existing.content_uri:
+                existing.content_uri = vid.content_uri
+            if vid.width and not existing.width:
+                existing.width = vid.width
+            if vid.height and not existing.height:
+                existing.height = vid.height
 
     valid_folders = [f for f in folder_map.values() if len(f.videos) > 0]
     result = sorted(valid_folders, key=lambda f: f.name.lower())
@@ -306,6 +313,8 @@ def scan_android_mediastore() -> list[LocalVideo]:
             "_display_name",
             "_size",
             "date_modified",
+            "width",
+            "height",
         ]
 
         cursor = content_resolver.query(EXTERNAL_URI, projection, None, None, None)
@@ -317,12 +326,19 @@ def scan_android_mediastore() -> list[LocalVideo]:
                     name = cursor.getString(2) or os.path.basename(path or "")
                     size = cursor.getLong(3)
                     mtime = cursor.getLong(4)
+                    try:
+                        width = int(cursor.getInt(5))
+                        height = int(cursor.getInt(6))
+                    except Exception:
+                        width = height = 0
                     if path and os.path.exists(path):
                         videos.append(
                             LocalVideo(
                                 name=name,
                                 path=path,
                                 size=size,
+                                width=max(0, width),
+                                height=max(0, height),
                                 modified=mtime,
                                 # Built through ContentUris so rows on
                                 # secondary volumes (SD card) resolve too —

@@ -14,7 +14,7 @@ GITHUB_REPO_URL = "https://github.com/Nwokike/ktv-player"
 # applicationId = org ng.kiri + product slug from the flet build flags,
 # the same id the Kiri license uses (KIRI_LICENSE_APP_ID).
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=ng.kiri.ktvplayer"
-CONTACT_EMAIL = "hello@kiri.ng"
+CONTACT_EMAIL = "onyeka@kiri.ng"
 # Cross-promotion: store devices open the Play developer listing (every
 # Kiri app in one place); everything else opens the kiri.ng showcase
 # that links each repo with live demos and downloads.
