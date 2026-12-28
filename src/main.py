@@ -100,6 +100,10 @@ class AppController:
         # True while a deep-linked video is the only view — closing it exits
         # to the calling app instead of popping to a cleared view stack.
         self._deep_link_open: bool = False
+        # The player that owns the current deep-link close path. Scoping the
+        # exit decision to this player stops a stale close-save from a
+        # replaced player finishing/exiting the newly opened one.
+        self._deep_link_player: object | None = None
         self.hls_proxy: HLSProxy | None = None
         # Explicit modal name stack so _handle_back can pop the
         # topmost dialog before popping a view.
@@ -591,17 +595,24 @@ class AppController:
             logger.info("play_stream locked, ignoring duplicate request")
             return
 
+        player = None
         async with self._play_lock:
             # Entry + failure logging: the first statements in the play
             # path, so a click can never produce zero output again.
             logger.info("play_stream: %s", url)
             try:
-                await self._do_play_stream(
+                player = await self._do_play_stream(
                     url, title, referer, headers, from_deep_link, extras, player_only
                 )
             except Exception:
                 logger.exception("play_stream failed for %s", url)
                 raise
+
+        # start_playback can await native platform replies / YouTube
+        # resolution. Do it outside the play lock so a slow or abandoned
+        # start can never wedge every later channel tap behind the lock.
+        if player is not None:
+            await self._safe_start_playback(player)
 
     async def _do_play_stream(
         self,
@@ -612,7 +623,7 @@ class AppController:
         from_deep_link: bool = False,
         extras: dict | None = None,
         player_only: bool = False,
-    ):
+    ) -> ImmersivePlayer | None:
         if not _is_valid_play_url(url):
             logger.warning("play_stream called with invalid URL: %s", url)
             from utils.notifications import notify_error
@@ -688,6 +699,13 @@ class AppController:
                 headers=headers,
             )
 
+        # A new play can arrive while an old player is still alive (warm
+        # deep link, Open With, replaced view). Close the old native player
+        # before building the new one so media_kit never owns two native
+        # players; flet-video 1.1.4 corrupts the live player when a second
+        # one starts.
+        await self._close_existing_players()
+
         # Create player view immediately so the screen isn't blank.
         # Wrap ImmersivePlayer in a FocusScope so Escape/Back while
         # the player is active closes it natively (no parallel
@@ -754,12 +772,35 @@ class AppController:
         # Deep-linked players are the only view (the shell was cleared at
         # the deep-link launch) — closing them exits to the caller app.
         self._deep_link_open = from_deep_link
+        self._deep_link_player = player if from_deep_link else None
 
         self.page.views.append(player_view)
         self.page.update()
+        return player
 
-        # Playback (ad is handled inside player.start_playback)
-        await self._safe_start_playback(player)
+    async def _close_existing_players(self) -> None:
+        """Stop every ImmersivePlayer still present in the view tree.
+
+        Called before a new player is built/replaces the view stack. A warm
+        deep link or Open With can arrive while another player is alive;
+        leaving both native players running corrupts playback."""
+        seen: set[int] = set()
+        for view in list(self.page.views):
+            for ctrl in self._view_children(view):
+                old_player = self._find_immersive_player(ctrl)
+                if old_player is None or id(old_player) in seen:
+                    continue
+                seen.add(id(old_player))
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(old_player.handle_close(), timeout=3.0)
+
+    def _view_for_player(self, player):
+        """The page view currently owning ``player`` (None once replaced)."""
+        for view in self.page.views:
+            for ctrl in self._view_children(view):
+                if ctrl is player or self._find_immersive_player(ctrl) is player:
+                    return view
+        return None
 
     def _close_player(self):
         if not self.page.views:
@@ -794,6 +835,7 @@ class AppController:
         launch cleared the shell, so there is no in-app screen to return
         to — MX-Player-style back-to-caller."""
         self._deep_link_open = False
+        self._deep_link_player = None
         await self._exit_app()
 
     async def _exit_app(self):
@@ -851,12 +893,7 @@ class AppController:
         # before replacing the view stack so media_kit never owns two native
         # players; the flet-video 1.1.4 teardown bug is far more likely to
         # corrupt a live player when a second one starts.
-        for view in list(self.page.views):
-            for ctrl in self._view_children(view):
-                old_player = self._find_immersive_player(ctrl)
-                if old_player is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(old_player.handle_close(), timeout=3.0)
+        await self._close_existing_players()
 
         logger.info("External media open: %s", candidate)
         await self.play_stream(
@@ -891,9 +928,23 @@ class AppController:
         route = self.page.route
         logger.info("Route changed: %s", route)
         parsed = urllib.parse.urlparse(route)
+        query_deeplink = (
+            parsed.path in ("/", "")
+            and bool(parsed.query)
+            and "url" in urllib.parse.parse_qs(parsed.query)
+        )
+        launch_route = (
+            parsed.scheme == "ktv"
+            or _is_external_local_route(route, parsed)
+            or query_deeplink
+        )
 
-        # Stop any active player when navigating away from /play
-        if route != "/play" and self.page.views:
+        # Stop any active player when navigating away from /play. A deep-link
+        # / external-open route is excluded: it replaces the player itself,
+        # and scheduling an async close-save here races the new player's view
+        # (the stale close-save could pop or exit the newly opened player).
+        # _do_play_stream / open_external_media close the old player first.
+        if route != "/play" and not launch_route and self.page.views:
             for v in self.page.views:
                 if v.route == "/play":
                     for ctrl in self._view_children(v):
@@ -944,25 +995,23 @@ class AppController:
             return
 
         # 2b. Deep Link fallback: Flet strips custom scheme → route is /?url=<base64>
-        if parsed.path in ("/", "") and parsed.query:
-            query_params = urllib.parse.parse_qs(parsed.query)
-            if "url" in query_params:
-                from core.deeplink import parse_deep_link
+        if query_deeplink:
+            from core.deeplink import parse_deep_link
 
-                candidate = f"ktv://play?{parsed.query}"
-                url, _title, _referer, _headers = parse_deep_link(candidate)
-                if not url:
-                    from utils.notifications import notify_error
+            candidate = f"ktv://play?{parsed.query}"
+            url, _title, _referer, _headers = parse_deep_link(candidate)
+            if not url:
+                from utils.notifications import notify_error
 
-                    notify_error("This link is invalid or has no playable URL.")
-                    return
-                logger.info("Deep link fallback detected via query parameter")
-                # Keep every parameter (headers/subtitles/control/position),
-                # not just url/title: the stripped-scheme path used to drop
-                # exactly the fields the player needs. player_only defers the
-                # shell clear until the player view exists.
-                self._handle_deep_link(candidate)
+                notify_error("This link is invalid or has no playable URL.")
                 return
+            logger.info("Deep link fallback detected via query parameter")
+            # Keep every parameter (headers/subtitles/control/position),
+            # not just url/title: the stripped-scheme path used to drop
+            # exactly the fields the player needs. player_only defers the
+            # shell clear until the player view exists.
+            self._handle_deep_link(candidate)
+            return
 
         # 3. AppShell handles all dashboard routing via the component tree.
         # Legacy /dashboard route handler was removed with the old views/ tree.
@@ -1062,18 +1111,33 @@ class AppController:
         except Exception:
             pass
 
-        if self._deep_link_open:
+        player_view = self._view_for_player(player)
+        deep_link_player = getattr(self, "_deep_link_player", None)
+        owns_deep_link = bool(self._deep_link_open) and deep_link_player in (
+            None,
+            player,
+        )
+        if owns_deep_link and player_view is not None:
             # Deep-linked player: back exits to the caller app. Checked
             # before the plain pop — the blank underlay keeps a second view
             # beneath the player, so len(views) > 1 is true here too.
             self._deep_link_open = False
+            self._deep_link_player = None
             logger.info("close-path: close-save -> exit to caller")
             await self._exit_to_caller()
-        elif len(self.page.views) > 1:
+        elif player_view is not None and len(self.page.views) > 1:
             logger.info("close-path: close-save -> pop view")
             self._is_player_closing = True
-            self.page.views.pop()
+            if self.page.views[-1] is player_view:
+                self.page.views.pop()
+            else:
+                # The player was replaced while this close-save was awaiting
+                # (warm deep link / Open With): remove only its own view,
+                # never pop the newer player that is now on top.
+                self.page.views.remove(player_view)
             self.page.update()
+        elif player_view is None:
+            logger.info("close-path: close-save -> player already replaced")
 
     def _save_top_player_position(self):
         """Best-effort checkpoint save for the top-most player (lifecycle
