@@ -94,7 +94,7 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         border_radius=4,
         ink=True,
         tooltip="Quality",
-        on_click=lambda e: player_inst.page.run_task(player_inst._open_player_settings),
+        on_click=lambda e: player_inst.page.run_task(player_inst._open_quality_picker),
     )
     player_inst.quality_btn = quality_btn
     player_inst.quality_row = quality_row
@@ -123,7 +123,7 @@ def build_player_controls(player_inst) -> fv.AdaptiveVideoControls:
         border_radius=4,
         ink=True,
         tooltip="Audio Track",
-        on_click=lambda e: player_inst.page.run_task(player_inst._open_player_settings),
+        on_click=lambda e: player_inst.page.run_task(player_inst._open_quality_picker),
     )
     player_inst.audio_btn = audio_btn
     player_inst.audio_row = audio_row

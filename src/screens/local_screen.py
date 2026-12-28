@@ -36,9 +36,11 @@ async def _get_storage_paths() -> list[str]:
     """Get accessible storage paths. Uses Flet's StoragePaths on Android
     (which returns real filesystem paths), falls back to hardcoded paths on desktop."""
     try:
-        from flet import StoragePaths
+        from flet import StoragePaths, context
 
-        sp = StoragePaths()
+        from core.shared_services import get_shared
+
+        sp = get_shared(context.page, "storage_paths", StoragePaths)
         paths = []
 
         # get_downloads_directory works on Android and returns a real path
@@ -96,9 +98,11 @@ def LocalScreen() -> Control:
         try:
             import json
 
-            from flet import SharedPreferences
+            from flet import SharedPreferences, context
 
-            sp = SharedPreferences()
+            from core.shared_services import get_shared
+
+            sp = get_shared(context.page, "shared_preferences", SharedPreferences)
             raw = await sp.get("ktv_custom_video_paths")
             if raw:
                 return json.loads(raw)
@@ -111,9 +115,11 @@ def LocalScreen() -> Control:
         try:
             import json
 
-            from flet import SharedPreferences
+            from flet import SharedPreferences, context
 
-            sp = SharedPreferences()
+            from core.shared_services import get_shared
+
+            sp = get_shared(context.page, "shared_preferences", SharedPreferences)
             await sp.set("ktv_custom_video_paths", json.dumps(paths))
         except Exception:
             pass
@@ -201,7 +207,6 @@ def LocalScreen() -> Control:
             from flet import FilePicker
 
             picker = FilePicker()
-            context.page.services.append(picker)
             context.page.file_picker = picker
         try:
             path = await picker.get_directory_path(dialog_title="Select Video Folder")
@@ -282,9 +287,7 @@ def LocalScreen() -> Control:
 
         from flet import context
 
-        from components.banner_ad import build_banner_ad
-
-        page = context.page
+        from components.native_ad import NativeAdSlot
 
         def _on_video_long_press(v):
             asyncio.create_task(_video_menu(v))
@@ -411,11 +414,9 @@ def LocalScreen() -> Control:
                     on_video_menu=lambda v: asyncio.create_task(_video_menu(v)),
                 )
             )
-            # Insert banner ad after the 5th folder (index 4)
+            # Insert a native card after the 5th folder (index 4)
             if idx == 4 and len(filtered_folders) > 5:
-                mid_banner = build_banner_ad(page)
-                if mid_banner:
-                    tiles.append(mid_banner)
+                tiles.append(NativeAdSlot(slot_key="local-mid", variant="small"))
 
         footer_hint = ft.Container(
             content=ft.Text(
@@ -428,10 +429,7 @@ def LocalScreen() -> Control:
             alignment=ft.Alignment.CENTER,
         )
 
-        banner = build_banner_ad(page)
-        if banner:
-            tiles.append(banner)
-
+        tiles.append(NativeAdSlot(slot_key="local-bottom", variant="small"))
         tiles.append(footer_hint)
 
         body = ft.Column(

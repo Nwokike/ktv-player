@@ -7,7 +7,8 @@ from flet import Control
 
 from components.channel_card import ChannelCard
 from components.empty_state import EmptyState
-from core.constants import AD_ROW_INTERVAL, PAGE_SIZE
+from components.native_ad import NativeAdSlot
+from core.constants import PAGE_SIZE
 
 # Grid layout
 _RUNS_COUNT = 3
@@ -84,10 +85,12 @@ def ChannelGrid(
             action_label=None,
         )
 
-    # Build grid sections with ads between chunks
+    # Build grid sections with an inline native card after the first 12
+    # channels of each page, plus a compact bottom native card.
     sections: list[Control] = []
-    for chunk_start in range(0, len(visible), AD_ROW_INTERVAL):
-        chunk = visible[chunk_start : chunk_start + AD_ROW_INTERVAL]
+    inline_every = 12
+    for chunk_start in range(0, len(visible), inline_every):
+        chunk = visible[chunk_start : chunk_start + inline_every]
 
         grid_controls = [
             _build_channel_card(ch, favorites_set, on_play, on_toggle_favorite)
@@ -100,26 +103,16 @@ def ChannelGrid(
                 run_spacing=12,
             )
         )
-
-        if chunk_start + AD_ROW_INTERVAL < len(visible) and ad_service:
-            ad_slot = (
-                ad_service.get_standard_banner_ad()
-                if hasattr(ad_service, "get_standard_banner_ad")
-                else None
+        if chunk_start + inline_every < len(visible):
+            sections.append(
+                NativeAdSlot(
+                    slot_key=f"grid-inline-{current_page}-{chunk_start}",
+                    variant="medium",
+                )
             )
-            if ad_slot:
-                sections.append(ad_slot)
-            else:
-                sections.append(ft.Container(height=12))
-
-    from flet import context
-
-    from components.banner_ad import build_banner_ad
-
-    page = context.page
-    bot_ad = build_banner_ad(page)
-    if bot_ad:
-        sections.append(bot_ad)
+    sections.append(
+        NativeAdSlot(slot_key=f"grid-bottom-{current_page}", variant="small")
+    )
 
     if total_pages > 1:
         from core.theme import AppColors

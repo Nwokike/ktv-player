@@ -12,7 +12,7 @@
   <a href="https://play.google.com/store/apps/details?id=ng.kiri.ktvplayer"><img src="https://img.shields.io/badge/Google_Play-Android-3DDC84?style=for-the-badge&logo=google-play&logoColor=white" alt="Google Play Store" /></a>
   <a href="https://github.com/Nwokike/ktv-player/releases/latest"><img src="https://img.shields.io/badge/Download_Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows" /></a>
   <a href="https://github.com/Nwokike/ktv-player/releases/latest"><img src="https://img.shields.io/badge/Download_Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" /></a>
-  <img src="https://img.shields.io/badge/Built_with-Flet_1.1.4-00B0FF?style=for-the-badge&logo=flutter&logoColor=white" alt="Flet" />
+  <img src="https://img.shields.io/badge/Built_with-Flet_1.2.2-00B0FF?style=for-the-badge&logo=flutter&logoColor=white" alt="Flet" />
   <img src="https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
 </p>
 
@@ -23,9 +23,10 @@
 | Platform | Download | Notes |
 | :---: | :---: | :--- |
 | 🤖 **Android** | [![Play Store](https://img.shields.io/badge/Google_Play-414141?style=flat-square&logo=google-play&logoColor=white)](https://play.google.com/store/apps/details?id=ng.kiri.ktvplayer) [![Uptodown](https://img.shields.io/badge/Uptodown-Download-brightgreen?style=flat-square&logo=uptodown&logoColor=white)](https://ktv-player.en.uptodown.com/android) | Recommended for Android mobile users |
-| 🪟 **Windows** | [![Windows Release](https://img.shields.io/badge/Download_Windows_Release-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Nwokike/ktv-player/releases/latest/download/KTV_Player_Setup.exe) | Automated standalone setup installer with desktop shortcut integration |
+| 🪟 **Windows** | [![Windows Release](https://img.shields.io/badge/Download_Windows_Release-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/Nwokike/ktv-player/releases/latest/download/KTV_Player_Setup.exe) | Automated setup installer with desktop shortcut integration (unsigned; SmartScreen may prompt until the app builds reputation or is signed) |
 | 🐧 **Linux (Debian/Ubuntu)** | [![Linux DEB](https://img.shields.io/badge/Download_Linux_DEB-FCC624?style=flat-square&logo=linux&logoColor=black)](https://github.com/Nwokike/ktv-player/releases/latest/download/KTV_Player_amd64.deb) | Desktop package tailored for Ubuntu, Debian, Linux Mint & Pop!_OS |
 | 🎩 **Linux (Fedora/RHEL)** | [![Linux RPM](https://img.shields.io/badge/Download_Linux_RPM-E91E63?style=flat-square&logo=redhat&logoColor=white)](https://github.com/Nwokike/ktv-player/releases/latest/download/KTV_Player_x86_64.rpm) | Desktop package tailored for Fedora, openSUSE, RHEL & CentOS |
+| 🐧 **Linux runtime** | — | Packages declare their runtime deps; full desktop client needs `libwebkit2gtk-4.1-0` and `zenity` (and `libmpv2`) |
 | 📦 **Linux (Universal Portable)** | [![Linux TAR.GZ](https://img.shields.io/badge/Download_Linux_TAR.GZ-9C27B0?style=flat-square&logo=linux&logoColor=white)](https://github.com/Nwokike/ktv-player/releases/latest/download/KTV_Player_linux_x86_64.tar.gz) | Universal standalone portable archive for Arch, Alpine, Steam Deck & all distros |
 
 ### Android Architecture Build Splits
@@ -119,7 +120,7 @@
 - **TV Remote Ready** — D-pad navigation with visible focus highlights and color transitions. Built for Android TV and Fire Stick.
 - **Dark/Light Mode** — System-aware theme with Glassmorphism UI and premium color palette.
 - **Offline-First** — 24-hour playlist cache. WAL-mode SQLite with NORMAL synchronous for instant history and favorites.
-- **Deep Link Support** — Launch directly into any stream via `ktv://play?url=<base64>` from other apps.
+- **Deep Link Support** — Launch directly into any stream via `ktv://play?url=<base64>&title=...` with optional headers, subtitles, resume position, control callbacks and preferred quality from other apps.
 - **Auto-Retry** — Failed streams automatically retry up to 3 times.
 - **Multi-Format Playback** — MKV, HLS (.m3u8), DASH (.mpd), MP4, and more via libmpv.
 

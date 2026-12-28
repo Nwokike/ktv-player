@@ -5,9 +5,20 @@ from collections.abc import Awaitable, Callable
 import flet as ft
 from flet import Control
 
-# Keys the Material platform emits for system Back. Verified against legacy
-# `core/focus_manager.py` line 31 (same set kept for parity).
-_BACK_KEYS = frozenset({"Back", "Escape", "BrowserBack", "Go Back"})
+# Keys for system Back/Escape. Include Flet 1.2 KeyboardKey members and the
+# legacy string labels older clients emitted.
+_BACK_KEYS = frozenset(
+    {
+        ft.KeyboardKey.ESCAPE,
+        ft.KeyboardKey.BROWSER_BACK,
+        ft.KeyboardKey.GO_BACK,
+        "Back",
+        "Escape",
+        "BrowserBack",
+        "Browser Back",
+        "Go Back",
+    }
+)
 
 
 def FocusScope(

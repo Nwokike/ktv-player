@@ -225,7 +225,10 @@ def _build_logs_dialog(page: ft.Page) -> ft.AlertDialog:
 
     async def _copy(e=None):
         try:
-            await ft.Clipboard().set(log_text.value)
+            from core.shared_services import get_shared
+
+            clipboard = get_shared(page, "clipboard", ft.Clipboard)
+            await clipboard.set(log_text.value)
             notify(LBL_LOG_COPIED)
         except Exception:
             # Android TV has no clipboard service in some images, and a
@@ -669,7 +672,10 @@ def SettingsScreen() -> Control:
 
     def _launch_url(url: str):
         async def _run():
-            await ft.UrlLauncher().launch_url(url)
+            from core.shared_services import get_shared
+
+            launcher = get_shared(about_page, "url_launcher", ft.UrlLauncher)
+            await launcher.launch_url(url)
 
         about_page.run_task(_run)
 
@@ -769,11 +775,9 @@ def SettingsScreen() -> Control:
         ],
     )
 
-    from components.banner_ad import build_banner_ad
+    from components.native_ad import NativeAdSlot
 
     page_obj = ft.context.page
-    banner_1 = build_banner_ad(page_obj)
-    banner_2 = build_banner_ad(page_obj)
 
     # -- 6. Premium (remove-ads) -------------------------------------------
     premium_service = getattr(page_obj, "premium", None)
@@ -907,7 +911,10 @@ def SettingsScreen() -> Control:
         if not recovery_id:
             return
         try:
-            await ft.Clipboard().set(recovery_id)
+            from core.shared_services import get_shared
+
+            clipboard = get_shared(page_obj, "clipboard", ft.Clipboard)
+            await clipboard.set(recovery_id)
             notify("Recovery ID copied")
         except Exception:
             notify_warning("Copy failed — clipboard unavailable on this device")
@@ -1000,12 +1007,14 @@ def SettingsScreen() -> Control:
         ],
     )
 
-    controls = [appearance]
-    if banner_1:
-        controls.append(banner_1)
-    controls.extend([localization, data_mgmt, terminal])
-    if banner_2:
-        controls.append(banner_2)
+    controls: list[Control] = [
+        appearance,
+        NativeAdSlot(slot_key="settings-top", variant="small"),
+        localization,
+        data_mgmt,
+        terminal,
+        NativeAdSlot(slot_key="settings-bottom", variant="small"),
+    ]
     # The play channel (the Play Store AAB) has no premium at all: the
     # console behind it has no Google Payments merchant profile, and an
     # external-checkout button inside a Play-distributed build is a policy
@@ -1014,6 +1023,28 @@ def SettingsScreen() -> Control:
     if CHANNEL != "play":
         controls.append(premium)
     controls.append(about)
+    ad_service = getattr(page_obj, "ad_service", None)
+    if ad_service is not None and getattr(
+        ad_service, "privacy_options_required", False
+    ):
+        controls.append(
+            _section_card(
+                "Privacy",
+                ft.Icons.PRIVACY_TIP,
+                [
+                    _setting_row(
+                        leading=ft.Icon(
+                            ft.Icons.PRIVACY_TIP, size=18, color=AppColors.PRIMARY
+                        ),
+                        title="Privacy options",
+                        subtitle="Manage your ad consent choices",
+                        on_click=lambda e: page_obj.run_task(
+                            ad_service.show_privacy_options
+                        ),
+                    )
+                ],
+            )
+        )
 
     return ft.ListView(
         controls=controls,

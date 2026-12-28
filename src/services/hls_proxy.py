@@ -44,11 +44,20 @@ def _fmt_bandwidth(bandwidth: int) -> str:
     return ""
 
 
+def _short_resolution(resolution: str) -> str:
+    """'1920x1080' -> '1080p'; falls back to the original string."""
+    if "x" in resolution:
+        height = resolution.split("x")[-1]
+        if height.isdigit():
+            return f"{height}p"
+    return resolution
+
+
 def _variant_label(variant: dict) -> str:
-    resolution = variant.get("resolution") or ""
+    resolution = _short_resolution(variant.get("resolution") or "")
     bw = _fmt_bandwidth(variant.get("bandwidth", 0))
     if resolution and bw:
-        return f"{resolution}  ({bw})"
+        return f"{resolution} ({bw})"
     return resolution or bw or f"Variant {variant.get('index', '?')}"
 
 
@@ -224,33 +233,62 @@ class HLSProxy:
         return upstream
 
     async def fetch_master(
-        self, target_url: str, headers: dict[str, str] | None = None
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
     ):
-        """Fetch a playlist for inspection. Returns the text or None."""
+        """Fetch an HLS playlist for inspection, reading only a bounded prefix.
+
+        A master/media playlist is tiny; a local or remote direct media body
+        can be gigabytes. Streaming a bounded prefix lets extensionless HLS
+        URLs be probed safely without pulling a whole MKV into memory.
+        Returns the text, or None when the body is not an HLS playlist.
+        """
         if not self._http_client:
             return None
+        merged = self._upstream_headers(referer, headers)
+        limit = 131_072
         try:
-            resp = await self._http_client.get(target_url, headers=headers or {})
-            if resp.status_code == 200:
-                return resp.text
+            stream = self._http_client.stream("GET", target_url, headers=merged)
+            async with stream as resp:
+                if resp.status_code != 200:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= limit:
+                        break
+            text = b"".join(chunks).decode("utf-8", errors="ignore")
+            if "#EXTM3U" not in text[:8192]:
+                return None
+            return text
         except Exception as ex:
             logger.debug("fetch_master failed for %s: %s", target_url, ex)
         return None
 
     async def fetch_variants(
-        self, target_url: str, headers: dict[str, str] | None = None
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
     ) -> list[dict]:
         """Fetch and parse the variant list of an HLS master playlist."""
-        text = await self.fetch_master(target_url, headers)
+        text = await self.fetch_master(target_url, headers, referer)
         if not text:
             return []
         return parse_hls_variants(text)
 
     async def fetch_audio_tracks(
-        self, target_url: str, headers: dict[str, str] | None = None
+        self,
+        target_url: str,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
     ) -> list[dict]:
         """Fetch and parse the external audio renditions of an HLS master."""
-        text = await self.fetch_master(target_url, headers)
+        text = await self.fetch_master(target_url, headers, referer)
         if not text:
             return []
         return parse_hls_audio_tracks(text)

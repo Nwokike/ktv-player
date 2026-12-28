@@ -67,7 +67,31 @@ _DIRECT_MEDIA_EXTENSIONS = (
     ".flac",
     ".wav",
     ".ogg",
+    ".flv",
+    ".mpd",
+    ".ts",
+    ".m2ts",
+    ".wmv",
+    ".3gp",
+    ".mpeg",
+    ".mpg",
+    ".f4v",
+    ".vob",
+    ".ogv",
+    ".rm",
+    ".rmvb",
+    ".divx",
+    ".xvid",
+    ".asf",
 )
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
 
 
 def _is_external_local_route(route: str, parsed) -> bool:
@@ -108,6 +132,8 @@ class AppController:
         # Explicit modal name stack so _handle_back can pop the
         # topmost dialog before popping a view.
         self._modal_stack: list[str] = []
+        self._shutdown_done = False
+        self._shutdown_lock: asyncio.Lock | None = None
 
     async def init(self):
         import sys
@@ -138,14 +164,10 @@ class AppController:
 
         self.page.on_error = self._on_global_error
 
-        # Register a singleton FilePicker at boot. FilePicker extends
-        # Service (verified .venv/controls/services/file_picker.py:166-167
-        # + service.py:11-19) and self-registers through page._services.
-        # Constructing it inline per-call loses the registration on
-        # Android — pages.services.append(picker) then assigns the
-        # reference so local_screen can call page.file_picker directly.
+        # One FilePicker per page. Flet 1.2 auto-registers a Service when it
+        # is constructed; the page attribute keeps a strong reference so the
+        # session's service GC does not unregister it.
         file_picker = ft.FilePicker()
-        self.page.services.append(file_picker)
         self.page.file_picker = file_picker
 
         # Init services
@@ -153,6 +175,7 @@ class AppController:
         logger.info("Database storage initialized successfully")
 
         self.ad_service = AdService(self.page)
+        self.page.ad_service = self.ad_service
         self.liveliness = LivelinessChecker(self.page)
         from services.update_service import UpdateService
 
@@ -231,6 +254,9 @@ class AppController:
                 premium = getattr(_controller, "premium", None)
                 if premium is not None:
                     page.run_task(premium.reconcile_if_due)
+                ad_service = getattr(_controller, "ad_service", None)
+                if ad_service is not None and not state.is_premium:
+                    page.run_task(ad_service.refresh_consent_on_resume)
             if _previous_lifecycle is not None:
                 result = _previous_lifecycle(e)
                 if hasattr(result, "__await__"):
@@ -270,7 +296,7 @@ class AppController:
         # Connectivity service — replaces DNS-probe polling with native listener
         connectivity = ft.Connectivity()
         connectivity.on_change = self._on_connectivity_change
-        self.page.services.append(connectivity)
+        self.connectivity = connectivity
 
         async def _init_connectivity():
             from flet import ConnectivityType
@@ -535,6 +561,16 @@ class AppController:
 
     async def _post_render_startup(self) -> None:
         """Startup work that must not block the first frame."""
+        # UMP consent + interstitial preload first (runs on every launch,
+        # including deep-link launches) so ads can serve as soon as allowed.
+        if state.is_premium:
+            state.ads_ready = True
+        else:
+            try:
+                await self.ad_service.gather_consent()
+            except Exception:
+                logger.warning("Ad startup failed", exc_info=True)
+
         try:
             await self.premium.reconcile()
         except Exception:
@@ -543,14 +579,6 @@ class AppController:
         # expiry is noticed even in a session left open for weeks. Hourly —
         # see premium_service for why not more often.
         self.premium.start_reconcile_loop()
-
-        # UMP consent + interstitial preload — never for premium users.
-        if not state.is_premium:
-            try:
-                await self.ad_service.gather_consent()
-                await self.ad_service.preload_interstitial()
-            except Exception:
-                logger.warning("Ad startup failed", exc_info=True)
 
     # --- Channel Loading ---
 
@@ -659,10 +687,14 @@ class AppController:
                 else:
                     title = "Stream"
 
-        # Save to history with resolved title
-        state.add_to_history(url, title)
-        with contextlib.suppress(Exception):
-            await db_manager.save_history(url, title)
+        # Deep-link sessions from a loopback proxy carry a one-run port/token;
+        # persisting that URL makes dead Recent rows. Caller controls resume
+        # for these via the deep link's position/control API instead.
+        ephemeral_deep_link = from_deep_link and _is_loopback_url(url)
+        if not ephemeral_deep_link:
+            state.add_to_history(url, title)
+            with contextlib.suppress(Exception):
+                await db_manager.save_history(url, title)
 
         headers = headers or {}
         referer_header = referer or headers.get("Referer")
@@ -735,6 +767,8 @@ class AppController:
             control_url=(extras or {}).get("control"),
             control_session=(extras or {}).get("session"),
             from_deep_link=from_deep_link,
+            preferred_variant=(extras or {}).get("variant"),
+            source_id=(extras or {}).get("source_id"),
         )
 
         player_view = ft.View(
@@ -806,19 +840,18 @@ class AppController:
         if not self.page.views:
             return
         if self._deep_link_open and self.page.views[-1].route == "/play":
-            # A deep-linked video sits on the blank underlay view (the shell
-            # was cleared at launch) — closing it returns to the caller.
-            # Checked BEFORE the plain pop branch: the underlay makes
-            # len(views) > 1 true for deep links too.
+            # Closing a deep-linked player returns to the caller app.
             player = self._player_in_top_view()
+            if player and getattr(player, "_close_cleanup_done", False):
+                # handle_close() already saved/notified/stopped this player.
+                self.page.run_task(self._exit_to_caller)
+                return
             if player and not (
                 getattr(player, "_is_closing", False)
                 and getattr(player, "_position_saved", False)
             ):
                 # Closing but not yet saved (e.g. a close raced in) — still
                 # run the awaited close-save so the position is persisted.
-                # Shared guard: this path used to schedule a second close
-                # alongside view_pop and could pop /play onto /blank.
                 self._begin_player_close(player)
                 return
             self.page.run_task(self._exit_to_caller)
@@ -837,6 +870,66 @@ class AppController:
         self._deep_link_open = False
         self._deep_link_player = None
         await self._exit_app()
+
+    async def shutdown(self) -> None:
+        """Idempotent teardown shared by desktop close, page close and Android exit."""
+        if self._shutdown_lock is None:
+            self._shutdown_lock = asyncio.Lock()
+        async with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+
+            from services.liveliness_checker import (
+                shutdown_workers as shutdown_liveliness,
+            )
+            from services.logo_cache import shutdown_workers as shutdown_logos
+
+            # Close active players: save position, send /ended, stop native video.
+            if self.page and getattr(self.page, "views", None):
+                seen: set[int] = set()
+                for view in list(self.page.views):
+                    for ctrl in self._view_children(view):
+                        player = self._find_immersive_player(ctrl)
+                        if player is None or id(player) in seen:
+                            continue
+                        seen.add(id(player))
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(player.handle_close(), timeout=4.0)
+
+            shutdown_liveliness()
+            shutdown_logos()
+            with contextlib.suppress(Exception):
+                if self.premium:
+                    self.premium.shutdown()
+            with contextlib.suppress(Exception):
+                if self.ad_service:
+                    await self.ad_service.close()
+
+            try:
+                from components.player.immersive_player import _orphan_tasks
+
+                if _orphan_tasks:
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(_orphan_tasks), return_exceptions=True),
+                        timeout=2.0,
+                    )
+            except Exception:
+                logger.debug(
+                    "Pending position writes could not be awaited", exc_info=True
+                )
+
+            try:
+                if getattr(self, "hls_proxy", None) is not None:
+                    await self.hls_proxy.stop()
+            except Exception:
+                logger.debug("HLS proxy shutdown failed", exc_info=True)
+            with contextlib.suppress(Exception):
+                from services.http_client import close_http_client
+
+                await close_http_client()
+            with contextlib.suppress(Exception):
+                await db_manager.close()
 
     async def _exit_app(self):
         """Finish the activity.
@@ -857,8 +950,17 @@ class AppController:
             await asyncio.sleep(0.2)
             exited = await asyncio.to_thread(pip_service.exit_app)
         if not exited:
+            await self.shutdown()
             try:
-                await self.page.window.close()
+                platform = getattr(self.page, "platform", None)
+                if platform in (
+                    ft.PagePlatform.LINUX,
+                    ft.PagePlatform.WINDOWS,
+                    ft.PagePlatform.MACOS,
+                ):
+                    await self.page.window.destroy()
+                else:
+                    await self.page.window.close()
             except Exception:
                 pass
 
@@ -1201,69 +1303,38 @@ async def main(page: ft.Page):
     await controller.init()
 
     page.on_route_change = controller.route_change
-    # Flet 1.1.4 system Back: the root view blocks the framework pop and the
-    # controller decides (dialog -> player -> tab -> OS exit).
+    # Root-shell system Back: the controller decides (dialog -> player ->
+    # tab -> OS exit).
     if page.views:
         page.views[0].can_pop = False
         page.views[0].on_confirm_pop = controller._confirm_shell_pop
         page.update()
 
-    # Graceful shutdown: cancel background workers and close resources
-    # when the page closes (app exit).
     async def _on_close(e=None):
-        from services.liveliness_checker import shutdown_workers as shutdown_liveliness
-        from services.logo_cache import shutdown_workers as shutdown_logos
-
-        # Stop any active video player before tearing down services
-        with contextlib.suppress(Exception):
-            if controller.page.views:
-                for v in controller.page.views:
-                    for ctrl in controller._view_children(v):
-                        player = controller._find_immersive_player(ctrl)
-                        if player:
-                            player._is_closing = True
-                            with contextlib.suppress(Exception):
-                                await player.video.stop()
-                            with contextlib.suppress(Exception):
-                                player.video.visible = False
-                                player.video.update()
-
-        shutdown_liveliness()
-        shutdown_logos()
-        with contextlib.suppress(Exception):
-            if controller.premium:
-                controller.premium.shutdown()
-        with contextlib.suppress(Exception):
-            if controller.ad_service:
-                await controller.ad_service.close()
-        with contextlib.suppress(Exception):
-            from services.http_client import close_http_client
-
-            # Position writes started from sync lifecycle hooks (will_unmount)
-        # outlive their caller; await them or the write is lost with the loop.
-        try:
-            from components.player.immersive_player import _orphan_tasks
-
-            if _orphan_tasks:
-                await asyncio.wait_for(
-                    asyncio.gather(*list(_orphan_tasks), return_exceptions=True),
-                    timeout=2.0,
-                )
-        except Exception:
-            logger.debug("Pending position writes could not be awaited", exc_info=True)
-
-        # The proxy owns a listening socket and a separate HTTP client;
-        # without this it stayed alive after the session closed.
-        try:
-            if getattr(controller, "hls_proxy", None) is not None:
-                await controller.hls_proxy.stop()
-        except Exception:
-            logger.debug("HLS proxy shutdown failed", exc_info=True)
-        await close_http_client()
-        with contextlib.suppress(Exception):
-            await db_manager.close()
+        await controller.shutdown()
 
     page.on_close = _on_close
+
+    # Desktop close runs cleanup before the process exits (Flet terminates
+    # immediately on window close without prevent_close).
+    try:
+        is_desktop = page.platform in (
+            ft.PagePlatform.LINUX,
+            ft.PagePlatform.WINDOWS,
+            ft.PagePlatform.MACOS,
+        )
+    except Exception:
+        is_desktop = False
+    if is_desktop:
+        page.window.prevent_close = True
+
+        async def _on_window_event(e):
+            if getattr(e, "type", None) == ft.WindowEventType.CLOSE:
+                await controller.shutdown()
+                with contextlib.suppress(Exception):
+                    await page.window.destroy()
+
+        page.window.on_event = _on_window_event
 
     await controller.route_change()
 

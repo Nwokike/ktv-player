@@ -3,6 +3,25 @@ date — works fully offline. One line per release; keep the entry for the
 current APP_VERSION in sync when bumping (guarded by tests)."""
 
 CHANGELOG: dict[str, str] = {
+    "2.4.0": (
+        "- Flet 1.2.2 across the stack (Flutter 3.50, Android JDK 21 build, faster transfers)\n"
+        "- Native ads styled to match the app replace banners across Home, Local, "
+        "Search, History and Settings; VOD playback gets a completion card and "
+        "an end-of-playback interstitial\n"
+        "- Preloaded interstitials with the 30-second global cooldown, plus a "
+        "scale-aware Home/History ad layout\n"
+        "- Quality picker shows HLS variants as 360p/720p/1080p and switches "
+        "native video/audio tracks live; stream probes now use source headers "
+        "and URLs with no file suffix can report HLS qualities\n"
+        "- Subtitles list embedded tracks from the stream alongside sidecar "
+        "tracks, respect the default track, and keep subtitle sync across track changes\n"
+        "- Deep-link sessions report position periodically, send ended on exit, "
+        "accept a preferred quality variant, and no longer leave dead loopback rows in history\n"
+        "- Desktop window close saves state and exits cleanly; search gains "
+        "clear/TV-focus handling, responsive filters, safer keyboard back keys, and updatable SnackBars\n"
+        "- Modern Windows installer, Linux packages with declared runtime "
+        "dependencies, and a JDK 21 / AGP 9.3 Android build"
+    ),
     "2.3.0": (
         "- KTV Player appears in Android's Open with / Play with chooser for "
         "local video files — local playback opens straight in the player and "

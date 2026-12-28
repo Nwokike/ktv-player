@@ -1,3 +1,15 @@
+"""Ads: UMP consent, AdMob native cards and preloaded interstitials.
+
+- UMP resolves consent on every launch (including deep-link launches). Ads
+  are requested once UMP's can_request_ads() allows them: after a completed
+  form that is true whether the user accepted or declined (the SDK serves
+  non-personalized ads after a decline). A pending required form keeps it
+  false until answered.
+- Interstitials use AdPreloader (buffer 2) with the global 30s cooldown
+  armed only when an ad opens.
+- Native cards use NativeAd styled with the app's card/text colors.
+"""
+
 import asyncio
 import logging
 import time
@@ -5,7 +17,7 @@ from collections.abc import Callable
 
 import flet as ft
 
-from core.constants import AD_PRELOAD_MAX_RETRIES, AD_PRELOAD_RETRY_DELAY
+from core.shared_services import get_shared
 from core.state import state
 
 try:
@@ -22,9 +34,7 @@ class AdService:
     BANNER_ID = "ca-app-pub-5679949845754640/5591770463"
     INTERSTITIAL_ID = "ca-app-pub-5679949845754640/8701238822"
     NATIVE_ID = "ca-app-pub-5679949845754640/3451279517"
-    # One global cooldown, armed only by a successful show. KTV's owner
-    # policy is 30 s; rapid starts never stack ads, and an episode that
-    # merely ended never triggers one.
+    # One global cooldown, armed only by a successful show.
     INTERSTITIAL_MIN_INTERVAL_SEC = 30.0
     _last_interstitial_at: float = 0.0
 
@@ -34,9 +44,6 @@ class AdService:
 
     @classmethod
     def _cooldown_ready(cls) -> bool:
-        # 0.0 is the "never shown" sentinel. Comparing it directly against
-        # time.monotonic() made the first ad skip for a minute on a freshly
-        # booted device/CI runner, where monotonic() can still be < 60.
         if cls._last_interstitial_at <= 0.0:
             return True
         return (
@@ -46,23 +53,12 @@ class AdService:
 
     def __init__(self, page: ft.Page):
         self.page = page
-        self.interstitial: fta.InterstitialAd | None = None
-        self._on_interstitial_close: Callable | None = None
-        self._preload_retry_count: int = 0
-        self._ad_closed_event: asyncio.Event | None = None
-        self._ad_loaded_event: asyncio.Event | None = None
-        # Sherlock's model (the standard for ads/consent in these apps):
-        # open by default, closed only when flet_ads itself is missing, and
-        # an error during UMP falls back to allowing ads with a warning —
-        # a failed consent call is not a denial.
-        self._can_request_ads: bool = True
-        self._shown_interstitial = None
-        self._fresh_pending = False
-        self._fresh_queued_at = 0.0
-        self._fresh_ad = None
-        self._generation = 0
         self._consent_manager = None
+        self._preloader = None
+        self._on_interstitial_close: Callable | None = None
+        self._can_request_ads: bool = True
         self._is_shutting_down: bool = False
+        self.privacy_options_required: bool = False
 
     def get_banner_unit_id(self) -> str:
         return self.BANNER_ID
@@ -73,286 +69,231 @@ class AdService:
     def get_native_unit_id(self) -> str:
         return self.NATIVE_ID
 
+    def _is_mobile(self) -> bool:
+        try:
+            return bool(self.page.platform.is_mobile())
+        except Exception:
+            return False
+
+    def _ads_allowed(self) -> bool:
+        return (
+            _HAS_FLET_ADS
+            and not self._is_shutting_down
+            and not state.is_premium
+            and self._is_mobile()
+            and self._can_request_ads
+            and bool(getattr(state, "ads_ready", False))
+        )
+
+    def _log_ad_error(self, e, context: str = "ad") -> None:
+        message = getattr(e, "message", None) or getattr(e, "data", None) or str(e)
+        code = getattr(e, "code", None)
+        domain = getattr(e, "domain", None)
+        logger.debug("%s error: %s (code=%s domain=%s)", context, message, code, domain)
+
+    def _on_paid(self, e) -> None:
+        try:
+            logger.debug(
+                "ad paid: value=%s %s precision=%s",
+                getattr(e, "value", None),
+                getattr(e, "currency_code", ""),
+                getattr(e, "precision", None),
+            )
+        except Exception:
+            pass
+
     # ── Consent Management (UMP) ──────────────────────────────────────────────
 
     async def gather_consent(self):
-        """Run UMP consent flow. Only shows UI in regulated regions (EEA/UK)."""
+        """Run UMP consent flow; always runs on every launch (incl. deep links)."""
         if not _HAS_FLET_ADS:
             logger.info("flet_ads not available — ads disabled this build")
             self._can_request_ads = False
+            state.ads_ready = True
             return
-        try:
-            if not self.page.platform.is_mobile():
-                self._can_request_ads = True
-                return
-        except Exception:
+        if not self._is_mobile():
             self._can_request_ads = True
+            state.ads_ready = True
             return
         try:
-            self._consent_manager = fta.ConsentManager()
-            if (
-                hasattr(self.page, "services")
-                and self._consent_manager not in self.page.services
-            ):
-                self.page.services.append(self._consent_manager)
+            cm = get_shared(self.page, "consent_manager", fta.ConsentManager)
+            self._consent_manager = cm
+            await cm.request_consent_info_update()
+            await cm.load_and_show_consent_form_if_required()
+            # can_request_ads() is true after a completed decision whether
+            # the user accepted or declined (SDK serves non-personalized
+            # after decline). It is false only while a required form is
+            # unanswered or request info failed.
+            self._can_request_ads = bool(await cm.can_request_ads())
+            try:
+                status = await cm.get_privacy_options_requirement_status()
+                self.privacy_options_required = (
+                    status == fta.PrivacyOptionsRequirementStatus.REQUIRED
+                )
+            except Exception:
+                self.privacy_options_required = False
+        except Exception as e:
+            # Failed UMP request is not a refusal; keep requesting ads.
+            logger.warning("UMP consent flow failed, allowing ad requests: %s", e)
+            self._can_request_ads = True
+        state.ads_ready = True
+        if self._can_request_ads and not state.is_premium:
+            await self.preload_interstitial()
+
+    async def refresh_consent_on_resume(self) -> None:
+        """Re-check UMP on foreground resume (re-prompts when required)."""
+        if not _HAS_FLET_ADS or not self._is_mobile() or self._consent_manager is None:
+            return
+        try:
             await self._consent_manager.request_consent_info_update()
             await self._consent_manager.load_and_show_consent_form_if_required()
-            self._can_request_ads = await self._consent_manager.can_request_ads()
+            self._can_request_ads = bool(await self._consent_manager.can_request_ads())
+            state.ads_ready = True
         except Exception as e:
-            # Sherlock's policy: a failed UMP call is not a refusal, so
-            # allow ads and say why. (Only an explicit can_request_ads()
-            # answer of False disables them.)
-            logger.warning("UMP consent flow failed, defaulting to allow ads: %s", e)
-            self._can_request_ads = True
+            logger.debug("UMP resume refresh failed: %s", e)
 
     async def show_privacy_options(self) -> str:
-        """Open the UMP privacy options form if regulation requires it.
-
-        Returns an honest outcome the UI can surface — never a silent no-op
-        (Sherlock's contract):
-          "form_shown" | "not_required" | "no_manager" | "error:<message>"
-        """
+        """UMP privacy options form (UI entry only shown if UMP requires it)."""
         if not self._consent_manager:
-            logger.warning("Privacy options requested but consent manager is missing")
             return "no_manager"
         try:
-            status = (
-                await self._consent_manager.get_privacy_options_requirement_status()
-            )
-        except Exception as e:
-            logger.warning("Privacy options status check failed: %s", e)
-            return f"error:{e}"
-        if status != fta.PrivacyOptionsRequirementStatus.REQUIRED:
-            logger.info("Privacy options form not required (status=%s)", status)
-            return "not_required"
-        try:
             await self._consent_manager.show_privacy_options_form()
-            self._can_request_ads = await self._consent_manager.can_request_ads()
-            logger.info(
-                "Privacy options form shown, can_request_ads=%s", self._can_request_ads
-            )
             return "form_shown"
         except Exception as e:
-            logger.warning("Privacy options form failed to open: %s", e)
+            logger.warning("Privacy options form failed: %s", e)
             return f"error:{e}"
 
-    def _create_ad_container(self, ad_control: ft.Control) -> ft.Control:
-        return ft.Container(
-            content=ft.Column(
-                [
-                    ad_control,
-                    ft.Text(
-                        "This app is 100% free. Ads help support the developer.",
-                        size=10,
-                        color=ft.Colors.with_opacity(0.5, ft.Colors.ON_SURFACE),
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=4,
-            ),
-            alignment=ft.Alignment.CENTER,
-            padding=6,
-            border_radius=16,
-            bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE)),
-            margin=ft.Margin(14, 4, 14, 4),
-            expand=True,
-        )
+    # ── Native ads ────────────────────────────────────────────────────────────
 
-    def get_native_style_ad(self) -> ft.Control | None:
+    def build_native_ad(
+        self,
+        page: ft.Page | None,
+        *,
+        variant: str = "medium",
+        slot_key: str = "",
+    ):
+        """Build a styled NativeAd card for a surface, or None when ineligible."""
         if (
             not _HAS_FLET_ADS
+            or page is None
+            or self._is_shutting_down
             or state.is_premium
-            or not self.page.platform.is_mobile()
             or not self._can_request_ads
+            or not getattr(state, "ads_ready", False)
         ):
             return None
         try:
-            ad = fta.BannerAd(
-                unit_id=self.get_banner_unit_id(),
-                width=300,
-                height=250,
-                on_error=lambda e: logger.warning(
-                    "BannerAd load error: %s", getattr(e, "data", e)
-                ),
-            )
-            return self._create_ad_container(ad)
+            is_mobile = bool(page.platform.is_mobile())
         except Exception:
-            return None
-
-    def get_standard_banner_ad(self) -> ft.Control | None:
-        if (
-            not _HAS_FLET_ADS
-            or state.is_premium
-            or not self.page.platform.is_mobile()
-            or not self._can_request_ads
-        ):
+            is_mobile = False
+        if not is_mobile:
             return None
         try:
-            ad = fta.BannerAd(
-                unit_id=self.get_banner_unit_id(),
-                width=320,
-                height=100,
-                on_error=lambda e: logger.warning(
-                    "BannerAd load error: %s", getattr(e, "data", e)
+            from core.theme import AppColors
+
+            is_dark = AppColors._is_dark(page)
+            bg = AppColors.get_card_bg(page)
+            text = AppColors.get_text(page)
+            dim = AppColors.get_text_dim(page)
+            small = variant == "small"
+            style = fta.NativeAdTemplateStyle(
+                template_type=(
+                    fta.NativeAdTemplateType.SMALL
+                    if small
+                    else fta.NativeAdTemplateType.MEDIUM
+                ),
+                bgcolor=bg,
+                corner_radius=12,
+                primary_text_style=fta.NativeAdTemplateTextStyle(
+                    color=text,
+                    font_style=fta.NativeAdTemplateFontStyle.BOLD,
+                ),
+                secondary_text_style=fta.NativeAdTemplateTextStyle(color=dim),
+                tertiary_text_style=fta.NativeAdTemplateTextStyle(
+                    color=dim if is_dark else text
+                ),
+                call_to_action_text_style=fta.NativeAdTemplateTextStyle(
+                    color="#FFFFFF",
+                    bgcolor=AppColors.PRIMARY,
+                    font_style=fta.NativeAdTemplateFontStyle.BOLD,
                 ),
             )
-            return self._create_ad_container(ad)
+            return fta.NativeAd(
+                key=ft.ValueKey(f"native-ad-{slot_key}") if slot_key else None,
+                unit_id=self.get_native_unit_id(),
+                template_style=style,
+                media_aspect_ratio=(
+                    None if small else fta.NativeAdMediaAspectRatio.LANDSCAPE
+                ),
+                on_error=lambda e: self._log_ad_error(e, "NativeAd"),
+                on_paid=self._on_paid,
+            )
         except Exception:
+            logger.debug("NativeAd build failed", exc_info=True)
             return None
 
-    def get_anchor_banner_ad(self) -> ft.Control | None:
-        if (
-            not _HAS_FLET_ADS
-            or state.is_premium
-            or not self.page.platform.is_mobile()
-            or not self._can_request_ads
-        ):
+    # ── Interstitials (AdPreloader) ───────────────────────────────────────────
+
+    def _on_fullscreen_open(self, e=None) -> None:
+        self._mark_shown()
+
+    def _on_fullscreen_close(self, e=None) -> None:
+        if self._is_shutting_down:
+            return
+        callback = self._on_interstitial_close
+        if callback:
+            if asyncio.iscoroutinefunction(callback):
+                try:
+                    self.page.run_task(callback)
+                except Exception:
+                    pass
+            else:
+                try:
+                    callback()
+                except Exception:
+                    pass
+
+    def _ensure_preloader(self):
+        if self._preloader is not None or not _HAS_FLET_ADS:
+            return self._preloader
+        if not self._ads_allowed():
             return None
         try:
-            ad = fta.BannerAd(
-                unit_id=self.get_banner_unit_id(),
-                width=320,
-                height=50,
-                on_error=lambda e: logger.warning(
-                    "BannerAd load error: %s", getattr(e, "data", e)
-                ),
+            preloader = fta.AdPreloader(
+                ad_format=fta.PreloadAdFormat.INTERSTITIAL,
+                unit_id=self.get_interstitial_unit_id(),
+                buffer_size=2,
+                on_load=lambda e: logger.debug("Interstitial preloaded"),
+                on_error=lambda e: self._log_ad_error(e, "AdPreloader"),
+                on_open=self._on_fullscreen_open,
+                on_close=self._on_fullscreen_close,
+                on_exhausted=lambda e: logger.debug("Interstitial preloader empty"),
+                on_paid=self._on_paid,
             )
-            return self._create_ad_container(ad)
+            self._preloader = preloader
+            return preloader
         except Exception:
+            logger.exception("Failed to create AdPreloader")
             return None
 
     async def preload_interstitial(self, on_close: Callable | None = None):
         if self._is_shutting_down:
-            logger.debug("Preload skipped: ad service is shutting down")
             return
         self._on_interstitial_close = on_close
-        self._ad_loaded_event = asyncio.Event()
-        try:
-            if (
-                not _HAS_FLET_ADS
-                or not self.page.platform.is_mobile()
-                or state.is_premium
-                or not self._can_request_ads
-            ):
-                self._ad_loaded_event.set()
-                return
-
-            logger.info("Preloading new InterstitialAd...")
-            ad = fta.InterstitialAd(
-                unit_id=self.get_interstitial_unit_id(),
-                on_load=lambda e: (
-                    logger.info("Interstitial ad preloaded successfully"),
-                    self._ad_loaded_event.set(),
-                ),
-                on_error=lambda e: (
-                    self._on_preload_error(e, on_close),
-                    self._ad_loaded_event.set(),
-                ),
-                on_open=lambda e: self._mark_shown(),
-                on_close=self._handle_close,
-            )
-            # Keep-alive: Flet's session drops unreferenced services after
-            # every event, which can unregister an ad nobody has displayed
-            # yet (the reason preloaded ads could vanish).
-            if ad not in self.page.services:
-                self.page.services.append(ad)
-            self.interstitial = ad
-            self._preload_retry_count = 0
-        except Exception:
-            logger.exception("Failed to preload InterstitialAd")
-            if self._ad_loaded_event:
-                self._ad_loaded_event.set()
-            self._handle_preload_error(on_close)
-
-    def _on_preload_error(self, e, on_close: Callable | None = None):
-        logger.error(
-            "Interstitial preload error: %s", e.data if hasattr(e, "data") else e
-        )
-        self._handle_preload_error(on_close)
-
-    def _handle_preload_error(self, on_close: Callable | None = None):
-        self.interstitial = None
-        if self._preload_retry_count < AD_PRELOAD_MAX_RETRIES:
-            self._retry_task = self.page.run_task(self._retry_preload, on_close)
-
-    async def _retry_preload(self, on_close: Callable | None = None):
-        self._preload_retry_count += 1
-        await asyncio.sleep(AD_PRELOAD_RETRY_DELAY)
-        if self.interstitial is None and not self._is_shutting_down:
-            await self.preload_interstitial(on_close)
-
-    async def close(self):
-        """Cancel pending retries and release resources."""
-        self._is_shutting_down = True
-        self._generation += 1
-        for ad in (self.interstitial, self._shown_interstitial):
-            if ad is not None:
-                _release_service(self.page.services, ad)
-        retry = getattr(self, "_retry_task", None)
-        if retry is not None and not retry.done():
-            retry.cancel()
-        self.interstitial = None
-        self._shown_interstitial = None
-        self._fresh_pending = False
-        self._fresh_ad = None
-        self._ad_loaded_event = None
-        self._ad_closed_event = None
-        self._on_interstitial_close = None
-
-    async def _handle_close(self, e):
-        closed = getattr(e, "control", None)
-        if closed is None:
-            logger.debug("Ignoring interstitial close without an ad identity")
+        if not _HAS_FLET_ADS or not self._is_mobile() or state.is_premium:
             return
-        if self._shown_interstitial is not closed:
-            # A stale close from an older ad must not clear a newer ref/gate.
-            if self._fresh_ad is closed:
-                self._fresh_pending = False
-                self._fresh_ad = None
-            if self.interstitial is closed:
-                self.interstitial = None
+        if not self._can_request_ads:
             return
-
-        logger.info("Interstitial ad closed by user")
-        if self._shown_interstitial is not None:
-            _release_service(self.page.services, self._shown_interstitial)
-            self._shown_interstitial = None
-        if self.interstitial is closed:
-            self.interstitial = None
-        if self._fresh_ad is closed:
-            self._fresh_pending = False
-            self._fresh_ad = None
-
-        if self._ad_closed_event is not None:
-            self._ad_closed_event.set()
-        if self._is_shutting_down:
-            return
-
-        if self._on_interstitial_close:
-            if asyncio.iscoroutinefunction(self._on_interstitial_close):
-                self.page.run_task(self._on_interstitial_close)
-            else:
-                self._on_interstitial_close()
-
-        # Preload the next interstitial ad immediately for the next playback
-        self.page.run_task(
-            self.preload_interstitial,
-            on_close=self._on_interstitial_close,
-        )
+        self._ensure_preloader()
 
     async def show_interstitial(self) -> bool:
-        """Show or queue an interstitial; never wait for it to close.
-
-        Same shape as Sherlock/Proot: a preloaded ad shows now, otherwise a
-        fresh ad shows itself on load. The 30s cooldown is stamped only from
-        the native `on_open` callback, once per successful show.
-        """
+        """Show a preloaded interstitial if gates and 30s cooldown allow."""
         if self._is_shutting_down:
-            logger.debug("Interstitial skipped: ad service is shutting down")
             return False
-        if not _HAS_FLET_ADS or state.is_premium or not self.page.platform.is_mobile():
+        if not _HAS_FLET_ADS or state.is_premium or not self._is_mobile():
+            return False
+        if not self._can_request_ads:
+            logger.info("Interstitial skipped: consent gate closed")
             return False
         if not self._cooldown_ready():
             logger.info(
@@ -360,126 +301,25 @@ class AdService:
                 time.monotonic() - self._last_interstitial_at,
             )
             return False
-        gen = self._generation
-        if self._fresh_pending:
-            if time.monotonic() - self._fresh_queued_at < 30.0:
-                logger.debug("Fresh interstitial still pending; not queuing another")
-                return False
-            # A load that never reports back must not wedge the gate forever.
-            self._fresh_pending = False
-            stale = self._fresh_ad
-            if stale is not None:
-                _release_service(self.page.services, stale)
-                if self._shown_interstitial is stale:
-                    self._shown_interstitial = None
-            self._fresh_ad = None
-
-        if self.interstitial is not None:
-            ad_to_show = self.interstitial
-            self.interstitial = None
-            if self._is_shutting_down or gen != self._generation:
-                _release_service(self.page.services, ad_to_show)
-                return False
-            # Strong ref until on_close: without it Flet's service GC can
-            # unregister the ad mid-display.
-            if (
-                self._shown_interstitial is not None
-                and self._shown_interstitial is not ad_to_show
-            ):
-                _release_service(self.page.services, self._shown_interstitial)
-            self._shown_interstitial = ad_to_show
-            try:
-                if self._is_shutting_down or gen != self._generation:
-                    _release_service(self.page.services, ad_to_show)
-                    if self._shown_interstitial is ad_to_show:
-                        self._shown_interstitial = None
-                    return False
-                logger.info("Showing preloaded interstitial ad...")
-                await ad_to_show.show()
-                # The preloaded ad's on_open already stamped the cooldown.
-                return True
-            except Exception:
-                logger.exception("Failed to show preloaded interstitial ad")
-                if self._shown_interstitial is ad_to_show:
-                    self._shown_interstitial = None
-                _release_service(self.page.services, ad_to_show)
-                return False
-            finally:
-                self.page.run_task(self.preload_interstitial)
-
-        async def _show(e):
-            ad = e.control
-            if self._is_shutting_down or gen != self._generation:
-                if self._shown_interstitial is ad:
-                    self._shown_interstitial = None
-                _release_service(self.page.services, ad)
-                if self._fresh_ad is ad:
-                    self._fresh_pending = False
-                    self._fresh_ad = None
-                return
-            try:
-                logger.info("On-demand interstitial ad loaded. Showing now...")
-                await ad.show()
-                # The fresh ad's on_open stamps the 30s cooldown.
-            except Exception:
-                logger.exception("Failed to show on-demand ad")
-                if self._shown_interstitial is ad:
-                    self._shown_interstitial = None
-                _release_service(self.page.services, ad)
-            finally:
-                if self._fresh_ad is ad:
-                    self._fresh_pending = False
-                    self._fresh_ad = None
-
-        def _on_error(e):
-            err = e.data if hasattr(e, "data") else str(e)
-            logger.error("On-demand ad error: %s", err)
-            failed = getattr(e, "control", None)
-            if failed is None:
-                logger.debug("Ignoring ad error without an ad identity")
-                return
-            _release_service(self.page.services, failed)
-            if self._shown_interstitial is failed:
-                self._shown_interstitial = None
-            if self._fresh_ad is failed:
-                self._fresh_pending = False
-                self._fresh_ad = None
-
-        if self._is_shutting_down or gen != self._generation:
+        preloader = self._preloader or self._ensure_preloader()
+        if preloader is None:
             return False
         try:
-            fresh_ad = fta.InterstitialAd(
-                unit_id=self.get_interstitial_unit_id(),
-                on_load=lambda e: self.page.run_task(_show, e),
-                on_error=_on_error,
-                on_open=lambda e: self._mark_shown(),
-                on_close=self._handle_close,
-            )
+            available = await preloader.get_available_count()
         except Exception:
-            logger.exception("Failed to create on-demand interstitial ad")
+            available = 1
+        if available <= 0:
+            logger.info("Interstitial skipped: no preloaded ad ready")
             return False
-        if self._is_shutting_down or gen != self._generation:
-            _release_service(self.page.services, fresh_ad)
+        try:
+            await preloader.show()
+            return True
+        except Exception as ex:
+            logger.debug("Interstitial show failed: %s", ex)
             return False
-        if (
-            self._shown_interstitial is not None
-            and self._shown_interstitial is not fresh_ad
-        ):
-            _release_service(self.page.services, self._shown_interstitial)
-        self._shown_interstitial = fresh_ad
-        self._fresh_ad = fresh_ad
-        if fresh_ad not in self.page.services:
-            self.page.services.append(fresh_ad)
-        self._fresh_pending = True
-        self._fresh_queued_at = time.monotonic()
-        logger.info("On-demand interstitial queued; it will show on load")
-        return True
 
-
-def _release_service(services: list, item) -> None:
-    """Drop a spent service from the keep-alive list so Flet's service GC
-    can unregister it; harmless if it is already gone (Sherlock pattern)."""
-    try:
-        services.remove(item)
-    except (ValueError, AttributeError):
-        pass
+    async def close(self):
+        self._is_shutting_down = True
+        self._preloader = None
+        self._consent_manager = None
+        self._on_interstitial_close = None

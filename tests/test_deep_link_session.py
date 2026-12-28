@@ -39,4 +39,6 @@ def test_parse_playback_extras_is_additive_for_legacy_links():
         "position": None,
         "control": None,
         "session": None,
+        "variant": None,
+        "source_id": None,
     }

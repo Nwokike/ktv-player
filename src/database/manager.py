@@ -15,7 +15,37 @@ def _resolve_storage_dir() -> Path:
     else:
         path = Path("storage/data")
     path.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_windows_storage(path)
     return path
+
+
+def _migrate_legacy_windows_storage(new_dir: Path) -> None:
+    """Copy a pre-company-metadata Windows DB into the Kiri location once.
+
+    Older builds used Flet's default "Your Company" company name, so
+    %APPDATA%/<company>/<product>/data changed when company became Kiri.
+    Copy only when the new DB doesn't exist yet and the old one does.
+    """
+    if (new_dir / "ktv_storage.json").exists():
+        return
+    appdata = os.getenv("APPDATA")
+    if not appdata:
+        return
+    legacy = Path(appdata) / "Your Company" / "KTV Player" / "data" / "ktv-player"
+    if not legacy.is_dir():
+        return
+    try:
+        import shutil
+
+        for src in legacy.iterdir():
+            if not src.is_file():
+                continue
+            dst = new_dir / src.name
+            if not dst.exists():
+                shutil.copy2(src, dst)
+        logger.info("Migrated legacy Windows storage from %s", legacy)
+    except Exception:
+        logger.warning("Legacy Windows storage migration failed", exc_info=True)
 
 
 class DatabaseManager:

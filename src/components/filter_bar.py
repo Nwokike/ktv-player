@@ -90,14 +90,9 @@ def FilterBar(
         if callable(on_change):
             on_change(partial)
 
-    # Responsive: bigger pills on TV/widescreen (>600px)
-    try:
-        from flet import context
-
-        _page_width = context.page.width or 0
-    except Exception:
-        _page_width = 0
-    _compact = _page_width <= 600
+    # Responsive: bigger pills on TV/widescreen (>600px), re-rendering when
+    # the window crosses the breakpoint (rotation/resize).
+    _compact = ft.use_page_size(lambda size: (size.width or 0) <= 600)
 
     # ---- 1. Country ----
     current_country = filters.get("country", "all")

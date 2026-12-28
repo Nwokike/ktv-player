@@ -43,6 +43,16 @@ def _can_add(
     return True
 
 
+def _selected_add_type(selected, fallback: str) -> str:
+    """Read SegmentedButton.selected across Flet versions (list or set)."""
+    if isinstance(selected, str):
+        return selected or fallback
+    try:
+        return next(iter(selected), fallback)
+    except TypeError:
+        return fallback
+
+
 @ft.component
 def AddCustomContentDialog(
     open: bool,
@@ -130,7 +140,9 @@ def AddCustomContentDialog(
                     ft.Text(LBL_TYPE, size=14, weight=ft.FontWeight.W_600),
                     ft.SegmentedButton(
                         selected=[add_type],
-                        on_change=lambda e: set_add_type(e.control.selected[0]),
+                        on_change=lambda e: set_add_type(
+                            _selected_add_type(e.control.selected, add_type)
+                        ),
                         segments=[
                             ft.Segment(value="playlist", label=ft.Text(LBL_PLAYLIST)),
                             ft.Segment(

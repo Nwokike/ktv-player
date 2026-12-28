@@ -67,22 +67,21 @@ def _hide_toast():
 
 
 def _show_snackbar(msg: str, bgcolor=None, persist: bool = False) -> None:
-    """Show a SnackBar via page.overlay. Best-effort."""
+    """Show a SnackBar through page's managed dialog stack (no overlay leak)."""
     from flet import context
 
     try:
         page = context.page
-        snack = ft.SnackBar(
-            content=ft.Text(msg),
-            bgcolor=bgcolor,
-            show_close_icon=True,
-            behavior=ft.SnackBarBehavior.FLOATING,
-            dismiss_direction=ft.DismissDirection.HORIZONTAL,
-            persist=persist,
+        page.show_dialog(
+            ft.SnackBar(
+                content=ft.Text(msg),
+                bgcolor=bgcolor,
+                show_close_icon=True,
+                behavior=ft.SnackBarBehavior.FLOATING,
+                dismiss_direction=ft.DismissDirection.HORIZONTAL,
+                persist=persist,
+            )
         )
-        page.overlay.append(snack)
-        snack.open = True
-        page.update()
     except Exception:
         pass
 
@@ -121,9 +120,11 @@ def _show_fullscreen_toast(msg: str) -> bool:
 
 
 def _dispatch(msg: str, bgcolor=None, persist: bool = False) -> None:
-    """Show notification across all active presentation layers."""
-    if _fullscreen_toast["active"]:
-        _show_fullscreen_toast(msg)
+    """Show notification on the visible layer: in-player chip in fullscreen,
+    otherwise the page SnackBar (never both — a SnackBar under native
+    fullscreen is invisible and would pop up stale after exiting)."""
+    if _fullscreen_toast["active"] and _show_fullscreen_toast(msg):
+        return
     _show_snackbar(msg, bgcolor=bgcolor, persist=persist)
 
 

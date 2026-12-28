@@ -10,7 +10,6 @@ import inspect
 
 import pytest
 
-from components.banner_ad import build_banner_ad
 from core.state import state
 from screens.settings_screen import SettingsScreen
 from services.ad_service import AdService
@@ -33,38 +32,34 @@ def _with_platform(page, mobile: bool = True):
 # ── Ad gating: premium users see no ads ──────────────────────────────────
 
 
-def test_banner_ad_getters_hidden_when_premium(fake_page):
+def test_native_ad_getter_hidden_when_premium(fake_page):
     _with_platform(fake_page)
     svc = AdService(fake_page)
-    # Consent now starts closed (fail-closed until UMP answers), so grant
-    # it explicitly to exercise the premium gate itself.
     svc._can_request_ads = True
+    state.ads_ready = True
 
     state.is_premium = False
-    assert svc.get_standard_banner_ad() is not None
-    assert svc.get_anchor_banner_ad() is not None
-    assert svc.get_native_style_ad() is not None
+    assert svc.build_native_ad(fake_page, variant="medium", slot_key="t") is not None
 
     state.is_premium = True
-    assert svc.get_standard_banner_ad() is None
-    assert svc.get_anchor_banner_ad() is None
-    assert svc.get_native_style_ad() is None
+    assert svc.build_native_ad(fake_page, variant="medium", slot_key="t") is None
 
 
-def test_build_banner_ad_collapses_when_premium(fake_page):
-    _with_platform(fake_page)
-
-    state.is_premium = True
-    assert build_banner_ad(fake_page).width == 0
-
-    state.is_premium = False
-    assert build_banner_ad(fake_page).width != 0
-
-
-def test_build_banner_ad_hidden_on_desktop(fake_page):
+def test_native_ad_hidden_on_desktop(fake_page):
     _with_platform(fake_page, mobile=False)
+    svc = AdService(fake_page)
+    svc._can_request_ads = True
+    state.ads_ready = True
     state.is_premium = False
-    assert build_banner_ad(fake_page).width == 0
+    assert svc.build_native_ad(fake_page, variant="medium", slot_key="t") is None
+
+
+def test_native_ad_waits_for_consent(fake_page):
+    _with_platform(fake_page)
+    svc = AdService(fake_page)
+    svc._can_request_ads = True
+    state.ads_ready = False
+    assert svc.build_native_ad(fake_page, variant="small", slot_key="t") is None
 
 
 @pytest.mark.asyncio
@@ -72,12 +67,11 @@ async def test_preload_skipped_when_premium(fake_page):
     _with_platform(fake_page)
     svc = AdService(fake_page)
     state.is_premium = True
+    state.ads_ready = True
 
     await svc.preload_interstitial()
 
-    assert svc.interstitial is None
-    assert svc._ad_loaded_event is not None
-    assert svc._ad_loaded_event.is_set()
+    assert svc._preloader is None
 
 
 @pytest.mark.asyncio
@@ -85,6 +79,7 @@ async def test_show_interstitial_blocked_when_premium(fake_page):
     _with_platform(fake_page)
     svc = AdService(fake_page)
     state.is_premium = True
+    state.ads_ready = True
 
     assert await svc.show_interstitial() is False
 

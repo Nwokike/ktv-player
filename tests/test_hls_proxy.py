@@ -131,7 +131,7 @@ class TestVariantParsing:
 
     def test_variant_labels_human_readable(self):
         variants = parse_hls_variants(MASTER)
-        assert "1280x720" in variants[0]["label"]
+        assert "720p" in variants[0]["label"]
         assert "Mbps" in variants[1]["label"]
 
 

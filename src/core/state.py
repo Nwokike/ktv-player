@@ -30,6 +30,11 @@ class AppState:
     # bare setting.
     is_premium: bool = False
 
+    # True once UMP has answered for this session (or consent is not needed).
+    # Native ad slots wait for this so no ad is requested before consent
+    # resolves; it flips reactively and triggers slots to render.
+    ads_ready: bool = False
+
     def __init__(self):
         self.channels = []
         self.history = []
@@ -84,6 +89,7 @@ class AppState:
         self.update_available = False
         self.update_data = None
         self.is_premium = False
+        self.ads_ready = False
 
 
 state = AppState()

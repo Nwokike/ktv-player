@@ -7,6 +7,7 @@ from flet import Control
 
 from components.channel_grid import ChannelGrid
 from components.empty_state import EmptyState
+from components.native_ad import NativeAdSlot
 from core.theme import AppColors
 from hooks.use_debounce import use_debounce
 
@@ -146,11 +147,29 @@ def SearchScreen(
         ),
     )
 
+    def _submit_search(e=None):
+        set_query(search_field.value or "")
+        search_field.blur()
+
+    def _clear_search(e=None):
+        search_field.clear()
+        set_query("")
+        search_field.blur()
+
     search_field = ft.TextField(
         value=query,
         hint_text="Search TV channels or local videos...",
         autofocus=True,
         prefix_icon=ft.Icons.SEARCH_ROUNDED,
+        suffix=ft.IconButton(
+            icon=ft.Icons.CANCEL_ROUNDED,
+            icon_size=16,
+            tooltip="Clear",
+            visible=bool(query),
+            on_click=_clear_search,
+        ),
+        move_focus_on_up_down_keys=True,
+        text_input_action=ft.TextInputAction.SEARCH,
         bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
         border_color=ft.Colors.TRANSPARENT,
         focused_border_color=AppColors.PRIMARY,
@@ -159,14 +178,22 @@ def SearchScreen(
         content_padding=16,
         expand=True,
         on_change=lambda e: set_query(e.control.value),
-        on_submit=lambda e: set_query(e.control.value),
+        on_submit=_submit_search,
     )
+
+    def _play_from_search(url: str, title: str | None = None):
+        search_field.blur()
+        if callable(on_play):
+            if title is None:
+                on_play(url)
+            else:
+                on_play(url, title)
 
     search_button = ft.IconButton(
         icon=ft.Icons.SEARCH_ROUNDED,
         icon_color=AppColors.PRIMARY,
         tooltip="Search",
-        on_click=lambda e: set_query(search_field.value if search_field.value else ""),
+        on_click=_submit_search,
     )
 
     back_button = ft.IconButton(
@@ -227,7 +254,7 @@ def SearchScreen(
             body = ChannelGrid(
                 channels=filtered_tv,
                 favorites_set=fav_set,
-                on_play=on_play if callable(on_play) else (lambda u: None),
+                on_play=_play_from_search,
                 on_toggle_favorite=on_toggle_favorite
                 if callable(on_toggle_favorite)
                 else (lambda u: None),
@@ -274,9 +301,7 @@ def SearchScreen(
                         max_lines=1,
                         overflow=ft.TextOverflow.ELLIPSIS,
                     ),
-                    on_click=lambda e, p=path: (
-                        on_play(p) if callable(on_play) else None
-                    ),
+                    on_click=lambda e, p=path: _play_from_search(p),
                 )
                 for name, path in visible_local_files
             ]
@@ -393,21 +418,16 @@ def SearchScreen(
                     )
                 )
 
+            local_controls.append(
+                NativeAdSlot(slot_key="search-local", variant="small")
+            )
             body = ft.Column(
                 controls=local_controls,
                 expand=True,
                 scroll=ft.ScrollMode.AUTO,
             )
 
-    from components.banner_ad import build_banner_ad
-
-    page_obj = ft.context.page
-    search_banner = build_banner_ad(page_obj)
-
-    column_controls = [header]
-    if search_banner:
-        column_controls.append(search_banner)
-    column_controls.append(body)
+    column_controls = [header, body]
 
     return ft.Container(
         expand=True,

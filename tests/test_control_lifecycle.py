@@ -24,20 +24,11 @@ async def test_notify_ended_calls_ended_and_clears_control():
     calls: list[str] = []
 
     class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def get(self, url):
+        async def get(self, url, timeout=None):
             calls.append(url)
             return mock.Mock()
 
-    with mock.patch("httpx.AsyncClient", FakeClient):
+    with mock.patch("services.http_client.get_http_client", return_value=FakeClient()):
         await player._notify_ended()
 
     assert calls

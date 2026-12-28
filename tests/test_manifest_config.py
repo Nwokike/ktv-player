@@ -8,12 +8,26 @@ def test_flet_stack_is_pinned_and_open_with_filters_exist():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
     deps = data["project"]["dependencies"]
     for dep in (
-        "flet==1.1.4",
-        "flet-ads==1.1.4",
-        "flet-permission-handler==1.1.4",
-        "flet-video==1.1.4",
+        "flet==1.2.2",
+        "flet-ads==1.2.2",
+        "flet-permission-handler==1.2.2",
+        "flet-video==1.2.2",
     ):
         assert dep in deps
+
+    tool = data["tool"]["flet"]
+    assert tool["company"] == "Kiri"
+    assert tool["artifact_name"] == "ktv"
+    assert tool["bundle_id"] == "ng.kiri.ktv"
+    assert data["tool"]["flet"]["linux"]["categories"] == [
+        "AudioVideo",
+        "Player",
+        "TV",
+    ]
+    permissions = data["tool"]["flet"]["android"]["permission"]
+    assert permissions["android.permission.READ_EXTERNAL_STORAGE"] == {
+        "maxSdkVersion": "32"
+    }
 
     filters = data["tool"]["flet"]["android"]["activity"]["intent_filter"]
     actions = [action for entry in filters for action in entry["actions"]]

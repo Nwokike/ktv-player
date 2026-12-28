@@ -68,12 +68,14 @@ def use_keyboard_shortcuts(
 
         async def _handler(e: ft.KeyboardEvent) -> None:
             handled = False
-            if e.key == "Escape" and not e.ctrl and not e.meta and not e.shift:
+            raw_key = getattr(e, "key", "")
+            key = (raw_key.value if hasattr(raw_key, "value") else str(raw_key)).lower()
+            is_escape = key == "escape" or key == ft.KeyboardKey.ESCAPE.value.lower()
+            if is_escape and not e.ctrl and not e.meta and not e.shift:
                 # Esc is the desktop/TV equivalent of the Android back
                 # press. While a player view is open the player's own focus
                 # scope already handles it — closing it from here as well
-                # would save and pop the view twice, landing the user on the
-                # bare /blank underlay.
+                # would save and pop the view twice.
                 player_open = any(
                     getattr(v, "route", "") == "/play" for v in (page.views or [])
                 )
@@ -83,13 +85,13 @@ def use_keyboard_shortcuts(
                     if hasattr(result, "__await__"):
                         await result
                     handled = True
-            elif e.ctrl and e.key.lower() == "k":
+            elif e.ctrl and key == "k":
                 if on_search is not None:
                     result = on_search()
                     if hasattr(result, "__await__"):
                         await result
                     handled = True
-            elif e.ctrl and e.key.lower() == "r" and on_refresh is not None:
+            elif e.ctrl and key == "r" and on_refresh is not None:
                 result = on_refresh()
                 if hasattr(result, "__await__"):
                     await result

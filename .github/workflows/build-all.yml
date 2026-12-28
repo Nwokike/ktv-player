@@ -9,11 +9,11 @@ on:
       build_version:
         description: "Build version"
         required: true
-        default: "2.3.0"
+        default: "2.4.0"
       build_number:
         description: "Build number"
         required: true
-        default: "21"
+        default: "22"
 
 permissions:
   contents: write
@@ -22,8 +22,8 @@ env:
   PYTHONUTF8: "1"
   FLET_CLI_NO_RICH_OUTPUT: "1"
   UV_PYTHON: "3.14"
-  BUILD_VERSION: ${{ inputs.build_version || '2.3.0' }}
-  BUILD_NUMBER: ${{ inputs.build_number || '21' }}
+  BUILD_VERSION: ${{ inputs.build_version || '2.4.0' }}
+  BUILD_NUMBER: ${{ inputs.build_number || '22' }}
 
 jobs:
   # ─── Q. Quality gate: lint + tests (blocks every build) ───────────────
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - name: Build APK (first pass may fail on IMA desugaring)
         run: |
           set +e
@@ -145,49 +145,15 @@ jobs:
         run: uv run flet build windows --yes --project ktv --product "KTV Player" --org ng.kiri --build-version ${{ env.BUILD_VERSION }} --build-number ${{ env.BUILD_NUMBER }} -v
 
       - name: Generate Icon for Installer
-        run: |
-          uv add pillow
-          uv run python -c "from PIL import Image; Image.open('src/assets/icon.png').save('src/assets/icon.ico', format='ICO', sizes=[(256, 256)])"
+        run: uv run --with pillow python -c "from PIL import Image; Image.open('src/assets/icon.png').save('src/assets/icon.ico', format='ICO', sizes=[(256, 256)])"
 
       - name: Build Windows Installer (Inno Setup)
         run: |
-          $IssContent = @"
-          [Setup]
-          AppId={{7B132174-8745-4B95-8F9B-983C66986F12}}
-          AppName=KTV Player
-          AppVersion=${{ env.BUILD_VERSION }}
-          AppPublisher=Kiri
-          AppPublisherURL=https://kiri.ng
-          AppSupportURL=https://kiri.ng/support
-          AppUpdatesURL=https://kiri.ng/updates
-          AppCopyright=Copyright (C) 2026 Kiri
-          DefaultDirName={autopf}\KTV Player
-          DefaultGroupName=KTV Player
-          OutputDir=.\build\installer
-          OutputBaseFilename=KTV_Player_Setup
-          Compression=lzma2
-          SolidCompression=yes
-          WizardStyle=modern
-          ArchitecturesAllowed=x64
-          ArchitecturesInstallIn64BitMode=x64
-          PrivilegesRequired=lowest
-          SetupIconFile=.\src\assets\icon.ico
-          UninstallDisplayIcon={app}\ktv.exe
-          CloseApplications=yes
-          AppMutex=KTVPlayer_Mutex
-
-          [Files]
-          Source: "build\windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-
-          [Icons]
-          Name: "{group}\KTV Player"; Filename: "{app}\ktv.exe"
-          Name: "{autodesktop}\KTV Player"; Filename: "{app}\ktv.exe"; Tasks: desktopicon
-
-          [Tasks]
-          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-          "@
-          Set-Content -Path "installer.iss" -Value $IssContent -Encoding UTF8
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc installer.iss
 
       - name: Upload directly to GitHub Release
         if: github.event_name != 'pull_request'
@@ -208,7 +174,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - name: Decode Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -300,7 +266,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - name: Decode Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -385,7 +351,8 @@ jobs:
       - name: Install Linux Build Dependencies & Packaging Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libmpv-dev mpv pkg-config rpm ruby ruby-dev
+          DEPS=$(uv run flet --version --json | python3 -c "import json,sys; print(' '.join(json.load(sys.stdin)['linux_dependencies']))")
+          sudo apt-get install -y $DEPS libwebkit2gtk-4.1-dev zenity rpm ruby ruby-dev
           sudo gem install --no-document fpm
       - name: Build Linux Bundle
         run: uv run flet build linux --yes --project ktv --product "KTV Player" --org ng.kiri --build-version ${{ env.BUILD_VERSION }} --build-number ${{ env.BUILD_NUMBER }} -v
@@ -397,31 +364,17 @@ jobs:
           tar -czf build/dist/KTV_Player_linux_x86_64.tar.gz -C build/linux .
 
           # 2. Stage filesystem tree for rich .deb and .rpm packages
-          mkdir -p pkg_root/usr/lib/ktvplayer pkg_root/usr/bin pkg_root/usr/share/applications pkg_root/usr/share/icons/hicolor/256x256/apps pkg_root/usr/share/pixmaps pkg_root/usr/share/metainfo
+          test -f build/linux/share/applications/ng.kiri.ktv.desktop || { echo "Flet desktop entry missing"; exit 1; }
+          mkdir -p pkg_root/usr/lib/ktvplayer pkg_root/usr/bin pkg_root/usr/share/applications pkg_root/usr/share/icons pkg_root/usr/share/pixmaps pkg_root/usr/share/metainfo
           cp -a build/linux/* pkg_root/usr/lib/ktvplayer/
           chmod +x pkg_root/usr/lib/ktvplayer/ktv
           ln -s /usr/lib/ktvplayer/ktv pkg_root/usr/bin/ktvplayer
 
-          # Icons
-          cp src/assets/icon.png pkg_root/usr/share/icons/hicolor/256x256/apps/ktvplayer.png
+          # Use Flet's generated desktop entry + icon theme tree
+          cp -a build/linux/share/. pkg_root/usr/share/
+          rm -rf pkg_root/usr/lib/ktvplayer/share
+          sed -i "s|^Exec=.*|Exec=/usr/lib/ktvplayer/ktv %U|" pkg_root/usr/share/applications/ng.kiri.ktv.desktop
           cp src/assets/icon.png pkg_root/usr/share/pixmaps/ktvplayer.png
-
-          # Desktop entry
-          cat <<EOF > pkg_root/usr/share/applications/ktvplayer.desktop
-          [Desktop Entry]
-          Version=1.0
-          Name=KTV Player
-          GenericName=IPTV & Local Media Player
-          Comment=High-performance IPTV rendering engine and local video player
-          Exec=/usr/bin/ktvplayer
-          Icon=ktvplayer
-          Terminal=false
-          Type=Application
-          Categories=AudioVideo;Player;TV;
-          Keywords=IPTV;Player;Video;Stream;M3U;TV;
-          StartupNotify=true
-          StartupWMClass=ktv
-          EOF
 
           # AppStream / AppData metainfo XML
           cat <<EOF > pkg_root/usr/share/metainfo/ng.kiri.ktvplayer.metainfo.xml
@@ -441,7 +394,7 @@ jobs:
                 <li>Budget Smart TV and desktop performance optimization</li>
               </ul>
             </description>
-            <launchable type="desktop-id">ktvplayer.desktop</launchable>
+            <launchable type="desktop-id">ng.kiri.ktv.desktop</launchable>
             <url type="homepage">https://kiri.ng</url>
             <developer_name>Kiri</developer_name>
           </component>
@@ -454,6 +407,17 @@ jobs:
               --maintainer "Kiri <support@kiri.ng>" \
               --url "https://kiri.ng" \
               --category "video" \
+              --depends "libgtk-3-0 | libgtk-3-0t64" \
+              --depends "libglib2.0-0 | libglib2.0-0t64" \
+              --depends "libgdk-pixbuf-2.0-0" \
+              --depends "libstdc++6" \
+              --depends "libgcc-s1" \
+              --depends "libc6" \
+              --depends "libmpv2 | libmpv1" \
+              --depends "libgstreamer-plugins-base1.0-0" \
+              --depends "libwebkit2gtk-4.1-0" \
+              --depends "libsecret-1-0" \
+              --depends "zenity" \
               -p build/dist/KTV_Player_amd64.deb \
               -C pkg_root .
 
@@ -464,6 +428,16 @@ jobs:
               --maintainer "Kiri <support@kiri.ng>" \
               --url "https://kiri.ng" \
               --category "Video" \
+              --depends "gtk3" \
+              --depends "glib2" \
+              --depends "gdk-pixbuf2" \
+              --depends "glibc" \
+              --depends "libstdc++" \
+              --depends "mpv-libs" \
+              --depends "gstreamer1-plugins-base" \
+              --depends "webkit2gtk4.1" \
+              --depends "libsecret" \
+              --depends "zenity" \
               -p build/dist/KTV_Player_x86_64.rpm \
               -C pkg_root .
 

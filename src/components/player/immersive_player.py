@@ -51,6 +51,21 @@ _NON_HLS_MEDIA_SUFFIXES = (
     ".ogg",
     ".ts",
     ".m4s",
+    ".flv",
+    ".mpd",
+    ".m2ts",
+    ".wmv",
+    ".3gp",
+    ".mpeg",
+    ".mpg",
+    ".f4v",
+    ".vob",
+    ".ogv",
+    ".rm",
+    ".rmvb",
+    ".divx",
+    ".xvid",
+    ".asf",
 )
 
 # Periodic VOD position checkpoint interval (see
@@ -191,6 +206,8 @@ class ImmersivePlayer(ft.Stack):
         control_url: str | None = None,
         control_session: str | None = None,
         from_deep_link: bool = False,
+        preferred_variant: int | None = None,
+        source_id: str | None = None,
     ):
         super().__init__()
         self.resource = resource
@@ -202,10 +219,24 @@ class ImmersivePlayer(ft.Stack):
         # Deep-link plays (ktv://) hide the in-player favorite star
         self.show_favorite_button = show_favorite
         self.expand = True
-        # External apps hand the separate subtitle tracks and a loopback control
-        # API with the stream (AniKato has sidecars; the rest embed theirs).
+        # Separate subtitle tracks supplied with the stream plus embedded
+        # tracks reported by the native player.
         self.subtitles = [t for t in (subtitles or []) if isinstance(t, dict)]
-        self._subtitle_selection: int | str = 0 if self.subtitles else "auto"
+        self._subtitle_selection: int | str = "auto"
+        self.selected_subtitle: int | str = "auto"
+        if self.subtitles:
+            default_idx = next(
+                (
+                    i
+                    for i, t in enumerate(self.subtitles)
+                    if isinstance(t, dict) and t.get("default")
+                ),
+                0,
+            )
+            self._subtitle_selection = default_idx
+            self.selected_subtitle = default_idx
+        self._embedded_subtitle_id: str | None = None
+        self._pending_embedded_subtitle_id: str | None = None
         self._subtitle_applied = False
         self._subtitle_delay: float = 0.0
         self._applied_subtitle_delay: float = 0.0
@@ -214,8 +245,21 @@ class ImmersivePlayer(ft.Stack):
         self.control_url = control_url
         self.control_session = control_session
         self.from_deep_link = from_deep_link
+        self.source_id = source_id
         self._heartbeat_task: asyncio.Task | None = None
         self._ad_task: asyncio.Task | None = None
+        self._completion_ad_task: asyncio.Task | None = None
+        self._completion_ad_shown = False
+        self._close_cleanup_done = False
+        self._replay_in_progress = False
+
+        # Native media-track/Audio-output state (flet-video 1.2).
+        self._native_video_tracks: list = []
+        self._native_audio_tracks: list = []
+        self._native_subtitle_tracks: list = []
+        self._audio_devices: list = []
+        self._preferred_variant = preferred_variant
+        self._preferred_variant_applied = False
 
         # Quality / audio-track switching (HLS proxy manifest pinning)
         self.hls_proxy = hls_proxy
@@ -351,6 +395,49 @@ class ImmersivePlayer(ft.Stack):
         )
         self._overlay_hidden = False
 
+        # End-of-playback overlay (VOD completion): replay/back + native ad.
+        self.completion_ad_slot = ft.Container(visible=False)
+        self.completion_overlay = ft.Container(
+            expand=True,
+            visible=False,
+            bgcolor=ft.Colors.with_opacity(0.88, ft.Colors.BLACK),
+            alignment=ft.Alignment.CENTER,
+            content=ft.Column(
+                controls=[
+                    ft.Icon(
+                        ft.Icons.CHECK_CIRCLE_ROUNDED,
+                        size=48,
+                        color=AppColors.PRIMARY,
+                    ),
+                    ft.Text(
+                        "Playback finished",
+                        size=18,
+                        color=ft.Colors.WHITE,
+                        weight=ft.FontWeight.W_600,
+                    ),
+                    self.completion_ad_slot,
+                    ft.Row(
+                        controls=[
+                            ft.FilledButton(
+                                content=ft.Text("Replay"),
+                                on_click=lambda e: self.page.run_task(self._replay),
+                            ),
+                            ft.OutlinedButton(
+                                content=ft.Text("Go Back"),
+                                on_click=lambda e: self.page.run_task(self._on_back),
+                            ),
+                        ],
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        spacing=12,
+                        wrap=True,
+                    ),
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=12,
+            ),
+        )
+
         # Speed control
         self._speed_idx = 2  # index of 1.0 in speeds list
         self._speeds = [0.25, 0.5, 1.0, 1.25, 1.5, 2.0]
@@ -377,6 +464,7 @@ class ImmersivePlayer(ft.Stack):
             ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
             self.video,
             self.overlay,
+            self.completion_overlay,
         ]
 
     def _mpv_properties(self, subtitle_delay: float | None = None) -> dict:
@@ -462,6 +550,8 @@ class ImmersivePlayer(ft.Stack):
             on_complete=self._on_complete,
             on_enter_fullscreen=self._on_enter_fullscreen,
             on_exit_fullscreen=self._on_exit_fullscreen,
+            on_media_tracks_change=self._on_media_tracks_change,
+            on_audio_devices_change=self._on_audio_devices_change,
         )
 
     # --- Controls ---
@@ -711,18 +801,17 @@ class ImmersivePlayer(ft.Stack):
     async def _control_get(self, action: str) -> dict | None:
         if not self.control_url:
             return None
-        import httpx
+        from services.http_client import get_http_client
 
         url = f"{self.control_url}{action}"
         if self.control_session:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}session={urllib.parse.quote(self.control_session)}"
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                data = response.json()
-                return data if isinstance(data, dict) else None
+            response = await get_http_client().get(url, timeout=8.0)
+            response.raise_for_status()
+            data = response.json()
+            return data if isinstance(data, dict) else None
         except Exception as ex:
             logger.warning("control %s failed: %s", action, ex)
             return None
@@ -751,28 +840,46 @@ class ImmersivePlayer(ft.Stack):
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
 
-    async def _control_position_call(self, action: str) -> None:
+    async def _control_position_call(
+        self, action: str, position: float | None = None, duration: float | None = None
+    ) -> None:
         if not self.control_url:
             return
+        pos = self._last_position if position is None else position
+        dur = self._last_duration if duration is None else duration
         query = urllib.parse.urlencode(
             {
                 "session": self.control_session or "",
-                "position": f"{self._last_position:.3f}",
-                "duration": f"{self._last_duration:.3f}",
+                "position": f"{pos:.3f}",
+                "duration": f"{dur:.3f}",
             }
         )
         try:
-            import httpx
+            from services.http_client import get_http_client
 
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                await client.get(f"{self.control_url}{action}?{query}")
+            await get_http_client().get(
+                f"{self.control_url}{action}?{query}", timeout=2.0
+            )
         except Exception:
             logger.debug("control %s callback failed", action, exc_info=True)
 
+    def _cancel_embedded_subtitle(self) -> None:
+        self._embedded_subtitle_id = None
+        self._pending_embedded_subtitle_id = None
+
+    def _clear_video_subtitle(self) -> None:
+        try:
+            self.video.subtitle_track = fv.VideoSubtitleTrack.none()
+            self.video.update()
+        except Exception:
+            pass
+
     def _apply_source_subtitle(self) -> None:
+        selection = self._subtitle_selection
+        if selection in ("off", "embedded", "local") or selection is None:
+            return
         track = None
         if self.subtitles:
-            selection = self._subtitle_selection
             if isinstance(selection, int) and 0 <= selection < len(self.subtitles):
                 track = self.subtitles[selection]
             elif selection == "auto":
@@ -790,19 +897,137 @@ class ImmersivePlayer(ft.Stack):
             )
             self.video.update()
             self._subtitle_applied = True
+            self._cancel_embedded_subtitle()
         except Exception:
             logger.debug("source subtitle apply failed", exc_info=True)
 
     def apply_subtitle(self, selection) -> None:
+        """Select auto/off/source sidecar subtitle (None = off)."""
+        if selection is None or selection == "off":
+            self._subtitle_selection = "off"
+            self.selected_subtitle = "off"
+            self._cancel_embedded_subtitle()
+            self._clear_video_subtitle()
+            return
         self._subtitle_selection = selection
-        if selection is None:
-            try:
-                self.video.subtitle_track = fv.VideoSubtitleTrack.none()
-                self.video.update()
-            except Exception:
-                pass
+        self.selected_subtitle = selection
+        if selection == "auto":
+            self._cancel_embedded_subtitle()
+            if self.subtitles:
+                self._apply_source_subtitle()
+            else:
+                try:
+                    self.video.subtitle_track = fv.VideoSubtitleTrack.auto()
+                    self.video.update()
+                except Exception:
+                    pass
             return
         self._apply_source_subtitle()
+
+    async def apply_embedded_subtitle(self, track_id: str | None) -> bool:
+        """Select an embedded subtitle track by native track ID (None=auto/off)."""
+        if track_id is None:
+            self.apply_subtitle("off")
+            return True
+        try:
+            accepted = await asyncio.wait_for(
+                self.video.set_subtitle_track(track_id), timeout=2.0
+            )
+        except Exception:
+            logger.debug("embedded subtitle select failed", exc_info=True)
+            return False
+        if accepted:
+            self._subtitle_selection = "embedded"
+            self.selected_subtitle = "embedded"
+            self._embedded_subtitle_id = track_id
+            self._pending_embedded_subtitle_id = None
+            self._subtitle_applied = True
+            return True
+        return False
+
+    async def apply_native_audio_track(self, track_id: str) -> bool:
+        if not self.video:
+            return False
+        try:
+            accepted = await asyncio.wait_for(
+                self.video.set_audio_track(track_id), timeout=2.0
+            )
+            if accepted:
+                self._current_audio = None
+                self._refresh_audio_label()
+            return bool(accepted)
+        except Exception:
+            logger.debug("native audio select failed", exc_info=True)
+            return False
+
+    async def apply_native_video_track(self, track_id: str) -> bool:
+        if not self.video:
+            return False
+        try:
+            accepted = await asyncio.wait_for(
+                self.video.set_video_track(track_id), timeout=2.0
+            )
+            if accepted:
+                self._refresh_quality_label()
+            return bool(accepted)
+        except Exception:
+            logger.debug("native video select failed", exc_info=True)
+            return False
+
+    async def apply_audio_device(self, name: str) -> bool:
+        if not self.video:
+            return False
+        try:
+            return bool(await asyncio.wait_for(self.video.set_audio_device(name), 2.0))
+        except Exception:
+            logger.debug("audio device select failed", exc_info=True)
+            return False
+
+    def _on_media_tracks_change(self, e) -> None:
+        if self._is_stale_video_event(e):
+            return
+        self._native_audio_tracks = list(getattr(e, "audio", None) or [])
+        self._native_video_tracks = list(getattr(e, "video", None) or [])
+        self._native_subtitle_tracks = list(getattr(e, "subtitle", None) or [])
+        pending = self._pending_embedded_subtitle_id
+        if pending and any(
+            getattr(t, "id", None) == pending for t in self._native_subtitle_tracks
+        ):
+            self._pending_embedded_subtitle_id = None
+            self._embedded_subtitle_id = pending
+            try:
+                self.page.run_task(self.apply_embedded_subtitle, pending)
+            except Exception:
+                pass
+        self._apply_probed_stream_options()
+
+    def _on_audio_devices_change(self, e) -> None:
+        if self._is_stale_video_event(e):
+            return
+        self._audio_devices = list(getattr(e, "devices", None) or [])
+
+    @staticmethod
+    def _short_track_label(track) -> str:
+        title = getattr(track, "title", None)
+        language = getattr(track, "language", None)
+        codec = getattr(track, "codec", None)
+        if title and language and title.lower() != language.lower():
+            return f"{title} ({language})"
+        return title or language or codec or f"Track {getattr(track, 'id', '?')}"
+
+    @staticmethod
+    def _video_track_label(track) -> str:
+        height = getattr(track, "height", None)
+        width = getattr(track, "width", None)
+        if height:
+            return f"{height}p"
+        if width and height:
+            return f"{width}x{height}"
+        return (
+            getattr(track, "title", None)
+            or getattr(track, "codec", None)
+            or f"Track {getattr(track, 'id', '?')}"
+        )
 
     # --- Subtitle sync (mpv sub-delay) ---
 
@@ -965,6 +1190,8 @@ class ImmersivePlayer(ft.Stack):
             "on_complete",
             "on_enter_fullscreen",
             "on_exit_fullscreen",
+            "on_media_tracks_change",
+            "on_audio_devices_change",
         ):
             try:
                 setattr(old_video, handler_name, None)
@@ -988,6 +1215,8 @@ class ImmersivePlayer(ft.Stack):
                 speed_text.value = f"{self._speeds[self._speed_idx]}x"
             except Exception:
                 pass
+        if self._subtitle_selection == "embedded" and self._embedded_subtitle_id:
+            self._pending_embedded_subtitle_id = self._embedded_subtitle_id
         self._apply_probed_stream_options()
         if self.safe_page is not None:
             try:
@@ -1202,6 +1431,18 @@ class ImmersivePlayer(ft.Stack):
             task.add_done_callback(_orphan_tasks.discard)
         except RuntimeError:
             pass
+        if self.control_url:
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(
+                    self._control_position_call(
+                        "position", pos_sec, self._last_duration
+                    )
+                )
+                _orphan_tasks.add(task)
+                task.add_done_callback(_orphan_tasks.discard)
+            except RuntimeError:
+                pass
 
     def _check_and_trigger_seek(self):
         # After media is ready / first tick, consume any pending one-shot seek target —
@@ -1276,7 +1517,13 @@ class ImmersivePlayer(ft.Stack):
                     pass
 
     def _enable_tap_to_close(self):
-        self.overlay.on_click = lambda _: self.page.run_task(self.handle_close)
+        # Tapping the loading/error surface runs the same close funnel as Back
+        # so it pops/exits the player (handle_close alone leaves the view up).
+        def _close(_e=None):
+            page = self.safe_page or self.page
+            page.run_task(self._on_back)
+
+        self.overlay.on_click = _close
 
     def _safe_update(self):
         try:
@@ -1321,13 +1568,11 @@ class ImmersivePlayer(ft.Stack):
 
     @property
     def can_switch_quality(self) -> bool:
-        """True only for real HLS sources that are safe to inspect.
+        """True for HTTP(S) sources worth a bounded HLS probe.
 
-        `fetch_master()` reads the entire response body. Probing a direct or
-        local download (especially a loopback `/local/....mkv`) would load
-        the whole episode into memory. Loopback is probed only when the path
-        is an HLS manifest (`.m3u8` or `.m3u`); remote direct media suffixes
-        are skipped.
+        `fetch_master()` reads only a bounded prefix, so extensionless
+        loopback HLS URLs can be probed safely. Local/downloaded direct media
+        and passthrough `/segment` URLs are still skipped by suffix/path.
         """
         if not self.hls_proxy or not self.source_url:
             return False
@@ -1337,45 +1582,58 @@ class ImmersivePlayer(ft.Stack):
         path = parsed.path.lower()
         host = (parsed.hostname or "").lower()
         if host in ("127.0.0.1", "localhost", "::1"):
-            return path.endswith((".m3u8", ".m3u"))
+            if path.endswith(_NON_HLS_MEDIA_SUFFIXES):
+                return False
+            if path.startswith(("/segment", "/file", "/local/")):
+                # /local/ may still be a downloaded HLS playlist; we only
+                # allow it when a manifest suffix is present.
+                return path.endswith((".m3u8", ".m3u"))
+            return True
         return not path.endswith(_NON_HLS_MEDIA_SUFFIXES)
 
-    async def list_variants(self) -> list[dict]:
-        """HLS master variants (cached). Empty for media playlists/non-HLS."""
-        if self._variants_cache is not None:
+    async def list_variants(self, *, refresh: bool = False) -> list[dict]:
+        """HLS master variants (cached when non-empty so failures can retry)."""
+        if not refresh and self._variants_cache:
             return self._variants_cache
         if not self.can_switch_quality:
             return []
         try:
             variants = await asyncio.wait_for(
                 self.hls_proxy.fetch_variants(
-                    self.source_url, headers=self.source_headers
+                    self.source_url,
+                    headers=self.source_headers,
+                    referer=self.source_referer,
                 ),
                 timeout=8.0,
             )
         except Exception:
             variants = []
-        self._variants_cache = variants or []
-        return self._variants_cache
+        if variants:
+            self._variants_cache = variants
+            return variants
+        return []
 
-    async def list_audio_tracks(self) -> list[dict]:
-        """External HLS audio renditions (cached). Muxed audio is not
-        switchable via manifest rewriting."""
-        if self._audio_tracks_cache is not None:
+    async def list_audio_tracks(self, *, refresh: bool = False) -> list[dict]:
+        """External HLS audio renditions (cached when non-empty)."""
+        if not refresh and self._audio_tracks_cache:
             return self._audio_tracks_cache
         if not self.can_switch_quality:
             return []
         try:
             tracks = await asyncio.wait_for(
                 self.hls_proxy.fetch_audio_tracks(
-                    self.source_url, headers=self.source_headers
+                    self.source_url,
+                    headers=self.source_headers,
+                    referer=self.source_referer,
                 ),
                 timeout=8.0,
             )
         except Exception:
             tracks = []
-        self._audio_tracks_cache = tracks or []
-        return self._audio_tracks_cache
+        if tracks:
+            self._audio_tracks_cache = tracks
+            return tracks
+        return []
 
     async def _swap_media(self, message: str) -> None:
         """Restart playback on the currently pinned resource, restoring the
@@ -1447,14 +1705,12 @@ class ImmersivePlayer(ft.Stack):
         )
 
     def _refresh_quality_label(self) -> None:
-        """Sync the quality button with the current pinning."""
+        """Sync the quality button with the current HLS pin or native track."""
         text = getattr(self, "quality_text", None)
         btn = getattr(self, "quality_btn", None)
         if not text or not btn:
             return
-        if self._current_variant is None:
-            text.value = "Auto"
-        else:
+        if self._current_variant is not None:
             current = next(
                 (
                     v
@@ -1468,65 +1724,129 @@ class ImmersivePlayer(ft.Stack):
                 if current
                 else f"V{self._current_variant + 1}"
             )
+        else:
+            selected_video = next(
+                (t for t in self._native_video_tracks if getattr(t, "selected", False)),
+                None,
+            )
+            text.value = (
+                self._video_track_label(selected_video) if selected_video else "Auto"
+            )
         try:
             btn.update()
         except Exception:
             pass
 
     def _refresh_audio_label(self) -> None:
-        """Sync the audio button with the current pinning."""
+        """Sync the audio button with HLS pinning or selected native track."""
         text = getattr(self, "audio_text", None)
         btn = getattr(self, "audio_btn", None)
         if not text or not btn:
             return
-        if self._current_audio is None:
-            text.value = "Default"
-        else:
+        if self._current_audio is not None:
             text.value = self._current_audio
+        else:
+            selected = next(
+                (t for t in self._native_audio_tracks if getattr(t, "selected", False)),
+                None,
+            )
+            text.value = self._short_track_label(selected) if selected else "Default"
         try:
             btn.update()
         except Exception:
             pass
 
     def _apply_probed_stream_options(self) -> None:
-        """Reveal quality/audio picker chips from already-probed caches.
-
-        Controls are rebuilt whenever the Video control is replaced or the
-        PiP button toggles availability; without this, probed HLS quality and
-        audio chips vanish until the next full probe.
-        """
+        """Reveal quality/audio picker chips from probed HLS/native tracks."""
         variants = self._variants_cache or []
         tracks = self._audio_tracks_cache or []
+        has_quality = len(variants) > 1 or len(self._native_video_tracks) > 1
+        has_audio = len(tracks) >= 2 or len(self._native_audio_tracks) >= 2
         q_btn = getattr(self, "quality_btn", None)
         q_row = getattr(self, "quality_row", None)
-        if q_btn is not None and q_row is not None and len(variants) > 1:
-            q_btn.content = q_row
-            q_btn.padding = ft.Padding(6, 3, 6, 3)
-            self._refresh_quality_label()
+        if q_btn is not None and q_row is not None:
+            if has_quality:
+                q_btn.content = q_row
+                q_btn.padding = ft.Padding(6, 3, 6, 3)
+                self._refresh_quality_label()
+            elif q_btn.content is not None:
+                q_btn.content = None
+                q_btn.padding = 0
+                try:
+                    q_btn.update()
+                except Exception:
+                    pass
         a_btn = getattr(self, "audio_btn", None)
         a_row = getattr(self, "audio_row", None)
-        if a_btn is not None and a_row is not None and len(tracks) >= 2:
-            a_btn.content = a_row
-            a_btn.padding = ft.Padding(6, 3, 6, 3)
-            self._refresh_audio_label()
+        if a_btn is not None and a_row is not None:
+            if has_audio:
+                a_btn.content = a_row
+                a_btn.padding = ft.Padding(6, 3, 6, 3)
+                self._refresh_audio_label()
+            elif a_btn.content is not None:
+                a_btn.content = None
+                a_btn.padding = 0
+                try:
+                    a_btn.update()
+                except Exception:
+                    pass
 
-    async def _probe_stream_options(self) -> None:
-        """Fetch variants/audio once playback is running; reveal the quality and
-        audio buttons in bottom bar only when the stream actually has options."""
-        if not self.can_switch_quality or self._is_closing:
+    async def _refresh_native_tracks(self) -> None:
+        """Query native tracks/outputs once (events may be missed on some builds)."""
+        video = self.video
+        if video is None:
             return
-        variants = await self.list_variants()
-        if variants:
-            await self.list_audio_tracks()
+        queries = (
+            ("get_audio_tracks", "_native_audio_tracks"),
+            ("get_video_tracks", "_native_video_tracks"),
+            ("get_subtitle_tracks", "_native_subtitle_tracks"),
+            ("get_audio_devices", "_audio_devices"),
+        )
+        for method_name, attr in queries:
+            method = getattr(video, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                result = await asyncio.wait_for(method(), timeout=1.5)
+            except Exception:
+                logger.debug("native track query %s failed", method_name, exc_info=True)
+                continue
+            if isinstance(result, list) and result:
+                setattr(self, attr, list(result))
+
+    async def _probe_stream_options(self, *, refresh: bool = False) -> None:
+        """Fetch HLS variants/audio and native track lists; refresh chips."""
+        if self._is_closing:
+            return
+        variants: list[dict] = []
+        if self.can_switch_quality:
+            variants = await self.list_variants(refresh=refresh)
+            if variants:
+                await self.list_audio_tracks(refresh=refresh)
+        await self._refresh_native_tracks()
         if self._is_closing:
             return
         self._apply_probed_stream_options()
+        pref = self._preferred_variant
+        if (
+            pref is not None
+            and not self._preferred_variant_applied
+            and variants
+            and 0 <= pref < len(variants)
+            and self._current_variant is None
+        ):
+            self._preferred_variant_applied = True
+            await self.apply_variant(pref)
+
+    async def _open_quality_picker(self) -> None:
+        """Open the unified quality/audio picker from a bottom-bar chip."""
+        from components.player.handlers import open_quality_picker
+
+        await open_quality_picker(self)
 
     async def open_quality_picker(self) -> None:
-        """Open the player settings dialog with Stream Quality & Audio options."""
-        from components.player.handlers import open_player_settings
-
-        await open_player_settings(self)
+        """Open the unified quality/audio picker."""
+        await self._open_quality_picker()
 
     async def enter_pip(self) -> bool:
         """Enter Android Picture-in-Picture now (button action)."""
@@ -1663,6 +1983,76 @@ class ImmersivePlayer(ft.Stack):
         except Exception as ex:
             logger.debug("Saving playback position failed: %s", ex)
 
+    def _is_vod_complete(self) -> bool:
+        return self._last_duration > 0
+
+    def _show_completion_overlay(self) -> None:
+        """Show the end-of-VOD card (replay/back + native ad when eligible)."""
+        if self._is_closing:
+            return
+        if not getattr(self, "_completion_ad_built", False):
+            self._completion_ad_built = True
+            builder = getattr(self.ad_service, "build_native_ad", None)
+            if callable(builder):
+                try:
+                    ad_ctrl = builder(
+                        self.safe_page,
+                        variant="medium",
+                        slot_key="player-end",
+                    )
+                    if ad_ctrl is not None:
+                        self.completion_ad_slot.content = ad_ctrl
+                        self.completion_ad_slot.visible = True
+                except Exception:
+                    logger.debug("completion native ad failed", exc_info=True)
+        self.overlay.visible = False
+        self.completion_overlay.visible = True
+        self._safe_update()
+
+    def _start_completion_ad(self) -> None:
+        """One interstitial per VOD playback at the natural end break."""
+        ad = self.ad_service
+        if ad is None or self._is_closing or self._completion_ad_shown:
+            return
+        show = getattr(ad, "show_interstitial", None)
+        if not callable(show):
+            return
+        self._completion_ad_shown = True
+        try:
+            self._completion_ad_task = self.page.run_task(show)
+        except Exception:
+            logger.debug("completion interstitial not scheduled", exc_info=True)
+
+    async def _replay(self) -> None:
+        """Restart the current media after a VOD completion overlay."""
+        if self._is_closing or self._replay_in_progress or not self.video:
+            return
+        self._replay_in_progress = True
+        try:
+            self.completion_overlay.visible = False
+            self._is_final_error = False
+            self._completion_ad_shown = False
+            self._reconnect_count = 0
+            self._last_position = 0.0
+            self._last_position_save = 0.0
+            self._overlay_hidden = False
+            self._show_progress("Replaying stream...")
+            self.video.playlist = [
+                fv.VideoMedia(self.resource, http_headers=self.http_headers),
+            ]
+            self.video.update()
+            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
+            if self._is_closing:
+                return
+            self._start_watchdog()
+            self._apply_source_subtitle()
+        except Exception as ex:
+            logger.warning("Replay failed: %s", ex)
+            if not self._is_closing:
+                self._show_final_error("Replay failed. Stream may be offline.")
+        finally:
+            self._replay_in_progress = False
+
     def _on_complete(self, e: ft.ControlEvent):
         if self._is_stale_video_event(e):
             return
@@ -1676,6 +2066,21 @@ class ImmersivePlayer(ft.Stack):
                         self.source_url, 0.0, self._last_duration
                     )
                 )
+        if self._is_vod_complete():
+            self._last_position = 0.0
+            if self.control_url:
+                with contextlib.suppress(Exception):
+                    loop = asyncio.get_running_loop()
+                    task = loop.create_task(
+                        self._control_position_call(
+                            "position", 0.0, self._last_duration
+                        )
+                    )
+                    _orphan_tasks.add(task)
+                    task.add_done_callback(_orphan_tasks.discard)
+            self._show_completion_overlay()
+            self._start_completion_ad()
+            return
         from components.player.handlers import handle_stream_complete
 
         handle_stream_complete(self, e)
@@ -1695,22 +2100,28 @@ class ImmersivePlayer(ft.Stack):
         ):
             self._subtitle_delay_task.cancel()
         self._subtitle_delay_task = None
-        await self._save_current_position()
-        if self.control_url:
-            await self._notify_ended()
+        if self._completion_ad_task is not None and not self._completion_ad_task.done():
+            self._completion_ad_task.cancel()
+        self._completion_ad_task = None
         try:
-            if self.video:
-                # 1. Async stop first — proper player cleanup
-                with contextlib.suppress(Exception):
-                    # A wedged native stop must not leave Back stuck forever.
-                    await asyncio.wait_for(self.video.stop(), timeout=2.0)
-                # 2. Hide the surface. Do NOT assign an empty playlist:
-                # flet-video 1.1.4's NativePlayer.remove raises RangeError on
-                # an empty list and can corrupt native playback (SIGSEGV).
-                self.video.visible = False
-                self.video.update()
-        except Exception as ex:
-            logger.debug("Ignored error while stopping video on close: %s", ex)
+            await self._save_current_position()
+            if self.control_url:
+                await self._notify_ended()
+            try:
+                if self.video:
+                    # 1. Async stop first — proper player cleanup
+                    with contextlib.suppress(Exception):
+                        # A wedged native stop must not leave Back stuck forever.
+                        await asyncio.wait_for(self.video.stop(), timeout=2.0)
+                    # 2. Hide the surface. Do NOT assign an empty playlist:
+                    # flet-video 1.1.4's NativePlayer.remove raises RangeError on
+                    # an empty list and can corrupt native playback (SIGSEGV).
+                    self.video.visible = False
+                    self.video.update()
+            except Exception as ex:
+                logger.debug("Ignored error while stopping video on close: %s", ex)
+        finally:
+            self._close_cleanup_done = True
 
     async def _on_back(self, e: ft.ControlEvent | None = None):
         await self.handle_close()
