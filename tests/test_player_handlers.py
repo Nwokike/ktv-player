@@ -289,6 +289,7 @@ class TestVodResumeAndPositionTracking:
 
         p = self._player("http://example.com/movie.mp4")
         p._last_duration = 600.0
+        p._last_position = 596.0
         with mock.patch.object(
             db_manager, "update_history_position", new_callable=mock.AsyncMock
         ) as mock_update:

@@ -213,23 +213,48 @@ class TestPlayerTracksAndClose:
         )
 
     @pytest.mark.asyncio
-    async def test_vod_completion_shows_overlay_not_reconnect(self):
+    async def test_vod_completion_resets_position_without_overlay(self):
         p = self._player()
         p._last_duration = 300.0
-        p._last_position = 0.0
+        p._last_position = 296.0
         p.control_url = "http://127.0.0.1:9/control/t/"
         p._control_position_call = mock.AsyncMock()
         with (
             mock.patch(
                 "components.player.immersive_player.db_manager.update_history_position",
                 new=mock.AsyncMock(),
-            ),
+            ) as upd,
             mock.patch("components.player.handlers.handle_stream_complete") as handle,
         ):
             p._on_complete(None)
             await asyncio.sleep(0)
-        assert p.completion_overlay.visible is True
+        assert not hasattr(p, "completion_overlay")
+        upd.assert_awaited_once_with("http://example.com/live.m3u8", 0.0, 300.0)
         p._control_position_call.assert_awaited_once_with("position", 0.0, 300.0)
+        handle.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_spurious_early_complete_keeps_resume_checkpoint(self):
+        p = self._player()
+        p._last_duration = 1440.0
+        p._last_position = 447.0
+        p._initial_resume_position = 447.0
+        p.source_url = "/videos/ep.mp4"
+        with (
+            mock.patch(
+                "components.player.immersive_player.db_manager.update_history_position",
+                new=mock.AsyncMock(),
+            ) as upd,
+            mock.patch("components.player.handlers.handle_stream_complete") as handle,
+        ):
+            p._on_complete(None)
+            await asyncio.sleep(0)
+        upd.assert_not_awaited()
+        handle.assert_not_called()
+        p._initial_resume_position = None
+        p._on_complete(None)
+        await asyncio.sleep(0)
+        upd.assert_not_awaited()
         handle.assert_not_called()
 
     @pytest.mark.asyncio

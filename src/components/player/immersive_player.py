@@ -305,10 +305,7 @@ class ImmersivePlayer(ft.Stack):
         self.source_id = source_id
         self._heartbeat_task: asyncio.Task | None = None
         self._ad_task: asyncio.Task | None = None
-        self._completion_ad_task: asyncio.Task | None = None
-        self._completion_ad_shown = False
         self._close_cleanup_done = False
-        self._replay_in_progress = False
 
         # Native media-track/Audio-output state (flet-video 1.2).
         self._native_video_tracks: list = []
@@ -458,49 +455,6 @@ class ImmersivePlayer(ft.Stack):
         )
         self._overlay_hidden = False
 
-        # End-of-playback overlay (VOD completion): replay/back + native ad.
-        self.completion_ad_slot = ft.Container(visible=False)
-        self.completion_overlay = ft.Container(
-            expand=True,
-            visible=False,
-            bgcolor=ft.Colors.with_opacity(0.88, ft.Colors.BLACK),
-            alignment=ft.Alignment.CENTER,
-            content=ft.Column(
-                controls=[
-                    ft.Icon(
-                        ft.Icons.CHECK_CIRCLE_ROUNDED,
-                        size=48,
-                        color=AppColors.PRIMARY,
-                    ),
-                    ft.Text(
-                        "Playback finished",
-                        size=18,
-                        color=ft.Colors.WHITE,
-                        weight=ft.FontWeight.W_600,
-                    ),
-                    self.completion_ad_slot,
-                    ft.Row(
-                        controls=[
-                            ft.FilledButton(
-                                content=ft.Text("Replay"),
-                                on_click=lambda e: self.page.run_task(self._replay),
-                            ),
-                            ft.OutlinedButton(
-                                content=ft.Text("Go Back"),
-                                on_click=lambda e: self.page.run_task(self._on_back),
-                            ),
-                        ],
-                        alignment=ft.MainAxisAlignment.CENTER,
-                        spacing=12,
-                        wrap=True,
-                    ),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=12,
-            ),
-        )
-
         # Speed control
         self._speed_idx = 2  # index of 1.0 in speeds list
         self._speeds = [0.25, 0.5, 1.0, 1.25, 1.5, 2.0]
@@ -526,7 +480,6 @@ class ImmersivePlayer(ft.Stack):
             ft.Container(expand=True, bgcolor=ft.Colors.BLACK),
             self.video,
             self.overlay,
-            self.completion_overlay,
         ]
 
     def _mpv_properties(self, subtitle_delay: float | None = None) -> dict:
@@ -2112,76 +2065,6 @@ class ImmersivePlayer(ft.Stack):
         except Exception as ex:
             logger.debug("Saving playback position failed: %s", ex)
 
-    def _is_vod_complete(self) -> bool:
-        return not self.is_live and self._last_duration > 0
-
-    def _show_completion_overlay(self) -> None:
-        """Show the end-of-VOD card (replay/back + native ad when eligible)."""
-        if self._is_closing:
-            return
-        if not getattr(self, "_completion_ad_built", False):
-            self._completion_ad_built = True
-            builder = getattr(self.ad_service, "build_native_ad", None)
-            if callable(builder):
-                try:
-                    ad_ctrl = builder(
-                        self.safe_page,
-                        variant="medium",
-                        slot_key="player-end",
-                    )
-                    if ad_ctrl is not None:
-                        self.completion_ad_slot.content = ad_ctrl
-                        self.completion_ad_slot.visible = True
-                except Exception:
-                    logger.debug("completion native ad failed", exc_info=True)
-        self.overlay.visible = False
-        self.completion_overlay.visible = True
-        self._safe_update()
-
-    def _start_completion_ad(self) -> None:
-        """One interstitial per VOD playback at the natural end break."""
-        ad = self.ad_service
-        if ad is None or self._is_closing or self._completion_ad_shown:
-            return
-        show = getattr(ad, "show_interstitial", None)
-        if not callable(show):
-            return
-        self._completion_ad_shown = True
-        try:
-            self._completion_ad_task = self.page.run_task(show)
-        except Exception:
-            logger.debug("completion interstitial not scheduled", exc_info=True)
-
-    async def _replay(self) -> None:
-        """Restart the current media after a VOD completion overlay."""
-        if self._is_closing or self._replay_in_progress or not self.video:
-            return
-        self._replay_in_progress = True
-        try:
-            self.completion_overlay.visible = False
-            self._is_final_error = False
-            self._completion_ad_shown = False
-            self._reconnect_count = 0
-            self._last_position = 0.0
-            self._last_position_save = 0.0
-            self._overlay_hidden = False
-            self._show_progress("Replaying stream...")
-            self.video.playlist = [
-                fv.VideoMedia(self.resource, http_headers=self.http_headers),
-            ]
-            self.video.update()
-            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
-            if self._is_closing:
-                return
-            self._start_watchdog()
-            self._apply_source_subtitle()
-        except Exception as ex:
-            logger.warning("Replay failed: %s", ex)
-            if not self._is_closing:
-                self._show_final_error("Replay failed. Stream may be offline.")
-        finally:
-            self._replay_in_progress = False
-
     def _on_complete(self, e: ft.ControlEvent):
         if self._is_stale_video_event(e):
             return
@@ -2191,10 +2074,29 @@ class ImmersivePlayer(ft.Stack):
 
         if self.is_live:
             # A live playlist can report a sliding-window duration; it is
-            # still live and must reconnect, never show VOD completion or
-            # overwrite a saved position.
+            # still live and must reconnect, never clear/overwrite a saved
+            # position.
             handle_stream_complete(self, e)
             return
+        # VOD reached its natural end: keep the last frame and let the user
+        # leave with Back — no blocking "finished" overlay or Replay step.
+        # Guard against a spurious completion signal fired while a resume
+        # seek is still pending or long before the reported duration ends:
+        # clearing the checkpoint there would erase the resume position.
+        if self._initial_resume_position is not None or self._pending_seek is not None:
+            logger.debug("Ignoring VOD complete while a resume seek is pending")
+            return
+        if self._last_duration <= 0 or self._last_position < max(
+            0.0, self._last_duration - 5.0
+        ):
+            logger.debug(
+                "Ignoring spurious VOD complete (pos=%.1f dur=%.1f)",
+                self._last_position,
+                self._last_duration,
+            )
+            return
+        # Clear the resume checkpoint and report the end to deep-link controls.
+        self._last_position = 0.0
         if self.source_url:
             with contextlib.suppress(Exception):
                 loop = asyncio.get_running_loop()
@@ -2203,22 +2105,14 @@ class ImmersivePlayer(ft.Stack):
                         self.source_url, 0.0, self._last_duration
                     )
                 )
-        if self._is_vod_complete():
-            self._last_position = 0.0
-            if self.control_url:
-                with contextlib.suppress(Exception):
-                    loop = asyncio.get_running_loop()
-                    task = loop.create_task(
-                        self._control_position_call(
-                            "position", 0.0, self._last_duration
-                        )
-                    )
-                    _orphan_tasks.add(task)
-                    task.add_done_callback(_orphan_tasks.discard)
-            self._show_completion_overlay()
-            self._start_completion_ad()
-            return
-        handle_stream_complete(self, e)
+        if self.control_url:
+            with contextlib.suppress(Exception):
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(
+                    self._control_position_call("position", 0.0, self._last_duration)
+                )
+                _orphan_tasks.add(task)
+                task.add_done_callback(_orphan_tasks.discard)
 
     # --- Close ---
 
@@ -2235,9 +2129,6 @@ class ImmersivePlayer(ft.Stack):
         ):
             self._subtitle_delay_task.cancel()
         self._subtitle_delay_task = None
-        if self._completion_ad_task is not None and not self._completion_ad_task.done():
-            self._completion_ad_task.cancel()
-        self._completion_ad_task = None
         try:
             await self._save_current_position()
             if self.control_url:

@@ -160,7 +160,7 @@ async def test_live_duration_ignored_and_position_not_saved():
         await p._save_current_position()
         p._maybe_save_position_periodically()
     upd.assert_not_awaited()
-    assert p._is_vod_complete() is False
+    assert not hasattr(p, "completion_overlay")
 
 
 @pytest.mark.asyncio
@@ -193,7 +193,7 @@ def test_live_completion_reconnects_instead_of_vod_overlay():
         p._on_complete(None)
     complete.assert_called_once()
     upd.assert_not_awaited()
-    assert p.completion_overlay.visible is False
+    assert not hasattr(p, "completion_overlay")
 
 
 def test_live_complete_reconnects_in_handler():
