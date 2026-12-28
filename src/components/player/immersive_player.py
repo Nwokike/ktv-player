@@ -26,6 +26,13 @@ logger = logging.getLogger(__name__)
 # mpv's network-timeout (10s) usually errors out first with a real reason.
 _WATCHDOG_SECONDS = 20.0
 
+# Native player method calls go through Flet's platform channel and await a
+# reply from Dart. If the control was unmounted/corrupted (e.g. a previous
+# player close race), that reply can never arrive; an unbounded await would
+# leave the play path wedged forever. Always bound them.
+_NATIVE_PLAY_TIMEOUT = 5.0
+_NATIVE_QUERY_TIMEOUT = 2.0
+
 # Never probe these as HLS: fetch_master() reads the whole response body, so
 # probing a local/downloaded MKV/MP4 through the loopback URL pulls the entire
 # episode into memory and freezes the phone. Only real playlists are probed.
@@ -1015,10 +1022,6 @@ class ImmersivePlayer(ft.Stack):
         if self._is_closing:
             return
 
-        if self._is_closing:
-            logger.info("Playback cancelled — player closed during ad")
-            return
-
         # Resolve YouTube URLs to direct streams (no yt-dlp binary needed).
         # VOD resolves via InnerTube; lives are best-effort — on failure the
         # original URL is kept, and desktop mpv still falls back to yt-dlp.
@@ -1044,15 +1047,28 @@ class ImmersivePlayer(ft.Stack):
                 # no-op, silently losing resume positions.
                 self.source_proxied = False
 
+        if self._is_closing:
+            logger.info("Playback cancelled — player closed during preparation")
+            return
+
         try:
             self.video.playlist = [
                 fv.VideoMedia(self.resource, http_headers=self.http_headers),
             ]
             self.video.update()
-            await self.video.play()
+            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
             self._start_post_playback_ad()
             self._start_watchdog()
-            playing = await self.video.is_playing()
+            try:
+                playing = await asyncio.wait_for(
+                    self.video.is_playing(), timeout=_NATIVE_QUERY_TIMEOUT
+                )
+            except Exception:
+                # A slow/closed platform channel must not fail a start that
+                # may already be playing; the watchdog/position events drive
+                # the overlay from here.
+                logger.debug("is_playing probe failed after start", exc_info=True)
+                playing = False
             if playing:
                 logger.info("Stream playback started successfully for '%s'", self.title)
                 self._hide_overlay()
@@ -1064,6 +1080,13 @@ class ImmersivePlayer(ft.Stack):
             self._apply_source_subtitle()
             if self.control_url:
                 self._start_heartbeat()
+        except TimeoutError:
+            logger.warning(
+                "Native play() timed out after %.1fs for '%s'",
+                _NATIVE_PLAY_TIMEOUT,
+                self.title,
+            )
+            self._show_final_error()
         except Exception:
             logger.exception("start_playback error")
             self._show_final_error()
@@ -1389,7 +1412,7 @@ class ImmersivePlayer(ft.Stack):
                 fv.VideoMedia(new_url, http_headers=self.http_headers),
             ]
             self.video.update()
-            await self.video.play()
+            await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
             self._start_watchdog()
             self._apply_source_subtitle()
         except Exception as ex:
@@ -1579,7 +1602,7 @@ class ImmersivePlayer(ft.Stack):
                     fv.VideoMedia(self.resource, http_headers=self.http_headers),
                 ]
                 self.video.update()
-                await self.video.play()
+                await asyncio.wait_for(self.video.play(), timeout=_NATIVE_PLAY_TIMEOUT)
         except Exception as ex:
             logger.error("Manual retry playback failed: %s", ex)
             self._show_final_error("Retry failed. Stream may be offline.")
