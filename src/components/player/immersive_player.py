@@ -154,6 +154,58 @@ def _quality_variants_for_ui(variants: list[dict]) -> list[dict]:
     return sorted(buckets.values(), key=_sort_key, reverse=True)
 
 
+def _valid_hls_variants(variants) -> list[dict]:
+    if not isinstance(variants, (list, tuple)):
+        return []
+    return [v for v in variants if isinstance(v, dict) and v.get("index") is not None]
+
+
+def _native_track_count(tracks) -> int:
+    if not isinstance(tracks, (list, tuple)):
+        return 0
+    return sum(1 for track in tracks if getattr(track, "id", None))
+
+
+def _distinct_hls_audio_names(tracks) -> set[str]:
+    if not isinstance(tracks, (list, tuple)):
+        return set()
+    names: set[str] = set()
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        name = track.get("name") or track.get("language")
+        if name:
+            names.add(str(name))
+    return names
+
+
+def quality_has_choices(variants, native_video) -> bool:
+    """True when more than one real quality choice exists.
+
+    HLS variants and the currently decoded native video track describe the
+    same stream on HLS sources, so use the larger count instead of summing
+    them. Used for the in-player chip only; Player Settings keeps showing
+    any detected quality option.
+    """
+    return (
+        max(len(_valid_hls_variants(variants)), _native_track_count(native_video)) > 1
+    )
+
+
+def audio_has_choices(hls_audio, native_audio) -> bool:
+    """True when more than one real audio track choice exists.
+
+    Follows the Settings dedupe (name or language) and ignores the synthetic
+    Default entry. Used for the in-player chip only.
+    """
+    return (
+        max(
+            len(_distinct_hls_audio_names(hls_audio)), _native_track_count(native_audio)
+        )
+        > 1
+    )
+
+
 def _android_activity_ref():
     """Resolve the running Android activity, or None off-device."""
     from jnius import autoclass
@@ -2128,12 +2180,11 @@ class ImmersivePlayer(ft.Stack):
         """
         variants = self._variants_cache or []
         tracks = self._audio_tracks_cache or []
-        # Show the chip whenever any quality choice is known, including a
-        # single discovered track (label shows Auto / 360p / 720p).
-        has_quality = bool(variants) or bool(self._native_video_tracks)
-        # One external audio rendition plus the manifest default is already
-        # a choice; native audio needs at least two tracks.
-        has_audio = bool(tracks) or len(self._native_audio_tracks) >= 2
+        # Chips are indicators of an actual choice: hide them when the
+        # stream exposes only one quality/audio option (Settings still lists
+        # whatever was detected).
+        has_quality = quality_has_choices(variants, self._native_video_tracks)
+        has_audio = audio_has_choices(tracks, self._native_audio_tracks)
         q_label = self._quality_label_text()
         a_label = self._audio_label_text()
         for variant in self._iter_control_variants():
@@ -2223,15 +2274,22 @@ class ImmersivePlayer(ft.Stack):
             await self.apply_variant(pref)
             return
         # Track lists / HLS master variants can still be loading just after
-        # the first positive progress tick on Android. Retry once so the
-        # quality chip appears without opening Settings.
-        if (
-            retries > 0
-            and not self._is_closing
-            and not variants
+        # the first positive progress tick on Android. Retry once so chips
+        # reflect late options without opening Settings.
+        no_tracks_yet = (
+            not variants
             and not self._native_video_tracks
             and not self._native_audio_tracks
-        ):
+        )
+        no_choice_yet = self.can_switch_quality and (
+            not quality_has_choices(
+                self._variants_cache or variants, self._native_video_tracks
+            )
+            or not audio_has_choices(
+                self._audio_tracks_cache or [], self._native_audio_tracks
+            )
+        )
+        if retries > 0 and not self._is_closing and (no_tracks_yet or no_choice_yet):
             await asyncio.sleep(0.5)
             if not self._is_closing:
                 await self._probe_stream_options(refresh=True, retries=retries - 1)

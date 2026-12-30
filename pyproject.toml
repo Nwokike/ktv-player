@@ -1,6 +1,6 @@
 [project]
 name = "ktv"
-version = "2.4.0"
+version = "2.4.1"
 description = "A lightning-fast TV player built for seamless network streaming and custom channel addition."
 readme = "README.md"
 requires-python = ">=3.14"
@@ -16,7 +16,7 @@ dependencies = [
 [tool.flet]
 org = "ng.kiri"
 product = "KTV Player"
-build_number = 22
+build_number = 23
 desktop_flavor = "full"
 company = "Kiri"
 copyright = "Copyright © 2026 Kiri"

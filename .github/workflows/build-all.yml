@@ -9,11 +9,11 @@ on:
       build_version:
         description: "Build version"
         required: true
-        default: "2.4.0"
+        default: "2.4.1"
       build_number:
         description: "Build number"
         required: true
-        default: "22"
+        default: "23"
 
 permissions:
   contents: write
@@ -22,8 +22,8 @@ env:
   PYTHONUTF8: "1"
   FLET_CLI_NO_RICH_OUTPUT: "1"
   UV_PYTHON: "3.14"
-  BUILD_VERSION: ${{ inputs.build_version || '2.4.0' }}
-  BUILD_NUMBER: ${{ inputs.build_number || '22' }}
+  BUILD_VERSION: ${{ inputs.build_version || '2.4.1' }}
+  BUILD_NUMBER: ${{ inputs.build_number || '23' }}
 
 jobs:
   # ─── Q. Quality gate: lint + tests (blocks every build) ───────────────

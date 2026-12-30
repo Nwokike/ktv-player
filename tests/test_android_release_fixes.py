@@ -141,7 +141,8 @@ class TestQualityProbeAndLiveDetection:
             calls += 1
             if calls >= 2:
                 p._native_video_tracks = [
-                    SimpleNamespace(id="v1", height=1080, width=1920, selected=True)
+                    SimpleNamespace(id="v1", height=1080, width=1920, selected=True),
+                    SimpleNamespace(id="v2", height=720, width=1280, selected=False),
                 ]
 
         p._refresh_native_tracks = native_refresh
@@ -152,7 +153,7 @@ class TestQualityProbeAndLiveDetection:
             await p._probe_stream_options()
 
         assert calls == 2
-        assert p._native_video_tracks
+        assert len(p._native_video_tracks) == 2
         for variant in p._control_variants:
             assert variant["quality_btn"].content is variant["quality_row"]
             btn = variant["quality_btn"]
@@ -176,7 +177,13 @@ class TestQualityProbeAndLiveDetection:
         p.hls_proxy = mock.MagicMock()
         p.hls_proxy.detect_live = mock.AsyncMock(return_value=None)
         p.list_variants = mock.AsyncMock(
-            side_effect=[[], [{"index": 0, "label": "720p", "resolution": "1280x720"}]]
+            side_effect=[
+                [],
+                [
+                    {"index": 0, "label": "720p", "resolution": "1280x720"},
+                    {"index": 1, "label": "1080p", "resolution": "1920x1080"},
+                ],
+            ]
         )
         p.list_audio_tracks = mock.AsyncMock(return_value=[])
         p._refresh_native_tracks = mock.AsyncMock()
@@ -186,9 +193,85 @@ class TestQualityProbeAndLiveDetection:
         ):
             await p._probe_stream_options()
         assert p.list_variants.await_count == 2
-        assert p._variants_cache
+        assert len(p._variants_cache) == 2
         for variant in p._control_variants:
             assert variant["quality_btn"].content is variant["quality_row"]
+
+    def test_single_quality_and_single_audio_options_keep_chips_hidden(self):
+        p = _player()
+        updates = self._track_control_updates(p)
+        p._native_video_tracks = [
+            SimpleNamespace(id="v1", height=1080, width=1920, selected=True)
+        ]
+        p._native_audio_tracks = [
+            SimpleNamespace(id="a1", title="English", selected=True)
+        ]
+        p._apply_probed_stream_options()
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is None
+            assert variant["audio_btn"].content is None
+        for control in updates.values():
+            control.update.assert_not_called()
+
+    def test_single_hls_variant_and_audio_keep_chips_hidden(self):
+        p = _player(resource="https://cdn.example/live/master.m3u8")
+        updates = self._track_control_updates(p)
+        p._variants_cache = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
+        p._audio_tracks_cache = [{"name": "English", "language": "en"}]
+        p._native_video_tracks = [
+            SimpleNamespace(id="v1", height=720, width=1280, selected=True)
+        ]
+        p._native_audio_tracks = [SimpleNamespace(id="a1", title="English")]
+        p._apply_probed_stream_options()
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is None
+            assert variant["audio_btn"].content is None
+        for control in updates.values():
+            control.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_single_variant_probe_retries_then_reveals_multiple_variants(self):
+        p = _player(resource="https://cdn.example/live/master.m3u8")
+        p.hls_proxy = mock.MagicMock()
+        p.hls_proxy.detect_live = mock.AsyncMock(return_value=None)
+        one = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
+        two = [
+            *one,
+            {"index": 1, "label": "1080p", "resolution": "1920x1080"},
+        ]
+        p.list_variants = mock.AsyncMock(side_effect=[one, two])
+        p.list_audio_tracks = mock.AsyncMock(return_value=[])
+        p._refresh_native_tracks = mock.AsyncMock()
+        self._track_control_updates(p)
+        with mock.patch(
+            "components.player.immersive_player.asyncio.sleep", new=mock.AsyncMock()
+        ):
+            await p._probe_stream_options()
+        assert p.list_variants.await_count == 2
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is variant["quality_row"]
+            assert variant["quality_btn"].update.called
+
+    @pytest.mark.asyncio
+    async def test_single_variant_probe_retries_once_and_stays_hidden(self):
+        p = _player(resource="https://cdn.example/live/master.m3u8")
+        p.hls_proxy = mock.MagicMock()
+        p.hls_proxy.detect_live = mock.AsyncMock(return_value=None)
+        one = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
+        p.list_variants = mock.AsyncMock(side_effect=[one, one])
+        p.list_audio_tracks = mock.AsyncMock(return_value=[])
+        p._refresh_native_tracks = mock.AsyncMock()
+        updates = self._track_control_updates(p)
+        with mock.patch(
+            "components.player.immersive_player.asyncio.sleep", new=mock.AsyncMock()
+        ):
+            await p._probe_stream_options()
+        assert p.list_variants.await_count == 2
+        for variant in p._control_variants:
+            assert variant["quality_btn"].content is None
+            assert variant["audio_btn"].content is None
+        for control in updates.values():
+            control.update.assert_not_called()
 
     def test_option_discovery_updates_all_chips_without_replacing_video(self):
         p = _player(resource="https://cdn.example/live/master.m3u8")
@@ -197,7 +280,10 @@ class TestQualityProbeAndLiveDetection:
         old_video = p.video
         old_controls = old_video.controls
         updates = self._track_control_updates(p)
-        p._variants_cache = [{"index": 0, "label": "720p", "resolution": "1280x720"}]
+        p._variants_cache = [
+            {"index": 0, "label": "720p", "resolution": "1280x720"},
+            {"index": 1, "label": "1080p", "resolution": "1920x1080"},
+        ]
 
         with mock.patch.object(
             p,

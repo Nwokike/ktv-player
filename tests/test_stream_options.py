@@ -1,5 +1,6 @@
 """v2.1.0 tests: quality/audio switching via proxy pinning + PiP guards."""
 
+from types import SimpleNamespace
 from unittest import mock
 
 import flet as ft
@@ -233,6 +234,76 @@ class TestSettingsDialogStreamSections:
             if getattr(c, "value", None) == "Stream (Quality & Audio)"
         )
         assert stream_header.visible is True
+
+    @pytest.mark.asyncio
+    async def test_settings_still_shows_single_hls_quality_option(self):
+        """Player Settings must stay unchanged: one HLS variant is still listed."""
+        player = mock.MagicMock()
+        player.include_subtitles_in_snapshot = True
+        player.snapshot_format = "image/png"
+        player.can_switch_quality = True
+        player._current_variant = None
+        player._current_audio = None
+        player._variants_cache = [{"index": 0, "label": "720p"}]
+        player._audio_tracks_cache = []
+        player.list_variants = mock.AsyncMock(return_value=player._variants_cache)
+        player.list_audio_tracks = mock.AsyncMock(return_value=[])
+        player.video = mock.MagicMock()
+        player.video.fit = ft.BoxFit.CONTAIN
+        player.page = mock.MagicMock()
+        player.page.run_task = mock.MagicMock()
+
+        await open_player_settings(player)
+
+        dialog = player.page.show_dialog.call_args[0][0]
+        stream_header = next(
+            c
+            for c in dialog.content.controls
+            if getattr(c, "value", None) == "Stream (Quality & Audio)"
+        )
+        quality_dd = next(
+            c for c in dialog.content.controls if getattr(c, "label", None) == "Quality"
+        )
+        assert stream_header.visible is True
+        assert quality_dd.visible is True
+        assert len(quality_dd.options) == 2
+
+    @pytest.mark.asyncio
+    async def test_settings_still_shows_single_native_quality_option(self):
+        """A single native video track is still exposed in Player Settings."""
+        player = mock.MagicMock()
+        player.include_subtitles_in_snapshot = True
+        player.snapshot_format = "image/png"
+        player.can_switch_quality = False
+        player._current_variant = None
+        player._current_audio = None
+        player._variants_cache = []
+        player._audio_tracks_cache = []
+        player._native_video_tracks = [
+            SimpleNamespace(id="v1", height=720, width=1280, selected=True)
+        ]
+        player._video_track_label = lambda track: "720p"
+        player.list_variants = mock.AsyncMock(return_value=[])
+        player.list_audio_tracks = mock.AsyncMock(return_value=[])
+        player.video = mock.MagicMock()
+        player.video.fit = ft.BoxFit.CONTAIN
+        player.page = mock.MagicMock()
+        player.page.run_task = mock.MagicMock()
+
+        await open_player_settings(player)
+
+        dialog = player.page.show_dialog.call_args[0][0]
+        stream_header = next(
+            c
+            for c in dialog.content.controls
+            if getattr(c, "value", None) == "Stream (Quality & Audio)"
+        )
+        quality_dd = next(
+            c for c in dialog.content.controls if getattr(c, "label", None) == "Quality"
+        )
+        assert stream_header.visible is True
+        assert quality_dd.visible is True
+        assert len(quality_dd.options) == 1
 
     @pytest.mark.asyncio
     async def test_stream_section_hidden_for_local_or_single_stream(self):

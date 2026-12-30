@@ -3,6 +3,11 @@ date — works fully offline. One line per release; keep the entry for the
 current APP_VERSION in sync when bumping (guarded by tests)."""
 
 CHANGELOG: dict[str, str] = {
+    "2.4.1": (
+        "- Player quality and audio chips now appear only when there is more "
+        "than one option to choose; single-quality or single-audio streams "
+        "no longer show a misleading chip"
+    ),
     "2.4.0": (
         "- Flet 1.2.2 across the stack (Flutter 3.50, Android JDK 21 build, faster transfers)\n"
         "- Native ads styled to match the app replace banners across Home, Local, "

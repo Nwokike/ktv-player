@@ -114,7 +114,8 @@ async def test_mount_patches_clicks_and_resize_reach_mounted_controls():
         # introduces the Row/Text/Icon controls exactly once.
         conn.messages.clear()
         player._variants_cache = [
-            {"index": 0, "label": "720p", "resolution": "1280x720"}
+            {"index": 0, "label": "720p", "resolution": "1280x720"},
+            {"index": 1, "label": "1080p", "resolution": "1920x1080"},
         ]
         player._apply_probed_stream_options()
         reveal_patches = list(conn.messages)

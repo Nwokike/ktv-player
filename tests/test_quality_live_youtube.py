@@ -17,6 +17,8 @@ from components.player.immersive_player import (
     ImmersivePlayer,
     _quality_variants_for_ui,
     _short_variant_label,
+    audio_has_choices,
+    quality_has_choices,
 )
 from core.utils import compact_label
 from services.hls_proxy import HLSProxy, classify_hls_live
@@ -70,6 +72,87 @@ def test_extra_quality_modal_is_gone():
     assert not hasattr(handlers, "open_quality_picker")
     assert not hasattr(immersive_player.ImmersivePlayer, "_open_quality_picker")
     assert "_open_player_settings" in inspect.getsource(controls_module)
+
+
+@pytest.mark.parametrize(
+    ("variants", "native_video", "expected"),
+    [
+        (None, None, False),
+        ([{"index": 0, "label": "720p"}], [], False),
+        (
+            [
+                {"index": 0, "label": "720p"},
+                {"index": 1, "label": "1080p"},
+            ],
+            [],
+            True,
+        ),
+        ([{"label": "missing index"}], [], False),
+        ([], [SimpleNamespace(id="v1", height=720)], False),
+        (
+            [],
+            [
+                SimpleNamespace(id="v1", height=720),
+                SimpleNamespace(id="v2", height=1080),
+            ],
+            True,
+        ),
+        (
+            [{"index": 0, "label": "720p"}],
+            [SimpleNamespace(id="v1", height=720)],
+            False,
+        ),
+        (
+            [
+                {"index": 0, "label": "720p"},
+                {"index": 1, "label": "1080p"},
+            ],
+            [SimpleNamespace(id="v1", height=1080)],
+            True,
+        ),
+        (
+            [{"index": 0, "label": "720p"}],
+            [SimpleNamespace(id="v1"), SimpleNamespace(id="v2")],
+            True,
+        ),
+        ([], [SimpleNamespace(title="no id")], False),
+    ],
+)
+def test_quality_has_choices_only_when_multiple_options(
+    variants, native_video, expected
+):
+    assert quality_has_choices(variants, native_video) is expected
+
+
+@pytest.mark.parametrize(
+    ("hls_audio", "native_audio", "expected"),
+    [
+        (None, None, False),
+        ([], [], False),
+        ([{"name": "English", "language": "en"}], [], False),
+        ([{"name": "English"}, {"name": "French"}], [], True),
+        ([{"name": "English"}, {"language": "English"}], [], False),
+        ([{"language": "en"}, {"language": "fr"}], [], True),
+        ([], [SimpleNamespace(id="a1")], False),
+        ([], [SimpleNamespace(id="a1"), SimpleNamespace(id="a2")], True),
+        ([{"name": "English"}], [SimpleNamespace(id="a1")], False),
+        (
+            [{"name": "English"}, {"name": "French"}],
+            [SimpleNamespace(id="a1")],
+            True,
+        ),
+        (
+            [{"name": "English"}],
+            [SimpleNamespace(id="a1"), SimpleNamespace(id="a2")],
+            True,
+        ),
+        ([{"name": "Audio"}], [SimpleNamespace(title="no id")], False),
+    ],
+)
+def test_audio_has_choices_only_when_multiple_options(
+    hls_audio, native_audio, expected
+):
+    assert audio_has_choices(hls_audio, native_audio) is expected
 
 
 def test_chip_labels_are_sanitized_and_compact():
