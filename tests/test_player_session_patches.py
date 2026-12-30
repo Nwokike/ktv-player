@@ -96,7 +96,7 @@ async def test_mount_patches_clicks_and_resize_reach_mounted_controls():
         }
         for message in mount_patches:
             body = _wire(message.body)
-            assert any(op[2] == "width" and op[3] == 160.0 for op in body["patch"][1:])
+            assert any(op[2] == "width" and op[3] == 112.0 for op in body["patch"][1:])
 
         # A click on the visible Android variant reaches Python and is not
         # rejected as detached or stale.
@@ -157,7 +157,7 @@ async def test_mount_patches_clicks_and_resize_reach_mounted_controls():
         assert len(slot_messages) == 2
         for message in slot_messages:
             body = _wire(message.body)
-            assert any(op[2] == "width" and op[3] == 600.0 for op in body["patch"][1:])
+            assert any(op[2] == "width" and op[3] == 552.0 for op in body["patch"][1:])
         assert len(vars(page).get("_resize_listeners", [])) == 1
     finally:
         # Unmounting restores the page resize listeners and cancels tasks.

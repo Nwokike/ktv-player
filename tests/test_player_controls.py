@@ -34,6 +34,14 @@ def _camera_buttons(bar):
     return [c for c in (bar or []) if getattr(c, "tooltip", None) == "Take Snapshot"]
 
 
+def _settings_buttons(bar):
+    return [
+        c
+        for c in (bar or [])
+        if getattr(c, "tooltip", None) == "Player & Snapshot Settings"
+    ]
+
+
 def _walk_controls(item, seen=None):
     if seen is None:
         seen = set()
@@ -90,17 +98,22 @@ def test_mobile_and_desktop_variants_use_distinct_control_instances():
     assert material_ids.isdisjoint(desktop_ids)
 
 
-def test_fav_and_camera_buttons_are_in_top_bar():
+def test_fav_camera_and_settings_buttons_are_in_top_bar():
     import flet_video as fv
 
     player = _player(show_favorite_button=True)
     controls = _fresh_controls(player)
     assert isinstance(controls, fv.AdaptiveVideoControls)
     for bar in (controls.material, controls.material_desktop):
-        assert _fav_buttons(bar.top_button_bar)
-        assert _camera_buttons(bar.top_button_bar)
+        top = bar.top_button_bar
+        fav = _fav_buttons(top)
+        camera = _camera_buttons(top)
+        settings = _settings_buttons(top)
+        assert fav and camera and settings
+        assert top.index(fav[0]) < top.index(camera[0]) < top.index(settings[0])
         assert not _fav_buttons(bar.bottom_button_bar)
         assert not _camera_buttons(bar.bottom_button_bar)
+        assert not _settings_buttons(bar.bottom_button_bar)
 
 
 def test_fav_button_hidden_when_show_favorite_false():
@@ -114,6 +127,9 @@ def test_fav_button_hidden_when_show_favorite_false():
         assert not _fav_buttons(bar.top_button_bar)
         assert not _fav_buttons(bar.bottom_button_bar)
         assert _camera_buttons(bar.top_button_bar)
+        assert _settings_buttons(bar.top_button_bar)
+        assert not _camera_buttons(bar.bottom_button_bar)
+        assert not _settings_buttons(bar.bottom_button_bar)
 
 
 def test_title_is_bounded_and_ellipsized():
@@ -147,9 +163,7 @@ def test_bottom_bar_keeps_transport_and_fullscreen_buttons():
         assert variant["quality_btn"] in bar
         assert variant["audio_btn"] in bar
         assert variant["speed_container"] in bar
-        assert any(
-            getattr(c, "tooltip", None) == "Player & Snapshot Settings" for c in bar
-        )
+        assert not _settings_buttons(bar)
 
 
 def test_desktop_controls_have_no_skip_buttons():

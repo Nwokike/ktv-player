@@ -303,6 +303,7 @@ def _build_controls_variant(player_inst, *, desktop: bool) -> dict:
                 fv.VideoSpacer(),
                 *([fav_btn] if fav_btn is not None else []),
                 camera_btn,
+                settings_btn,
             ],
             bottom_button_bar=[
                 fv.VideoVolumeButton(slider_width=80, icon_color=ft.Colors.WHITE),
@@ -315,7 +316,6 @@ def _build_controls_variant(player_inst, *, desktop: bool) -> dict:
                 audio_btn,
                 speed_container,
                 sub_btn,
-                settings_btn,
                 fv.VideoFullscreenButton(icon_color=ft.Colors.WHITE, icon_size=18.0),
             ],
             seek_bar_position_color=AppColors.PRIMARY,
@@ -350,6 +350,7 @@ def _build_controls_variant(player_inst, *, desktop: bool) -> dict:
                 fv.VideoSpacer(),
                 *([fav_btn] if fav_btn is not None else []),
                 camera_btn,
+                settings_btn,
             ],
             bottom_button_bar=[
                 fv.VideoPositionIndicator(
@@ -360,7 +361,6 @@ def _build_controls_variant(player_inst, *, desktop: bool) -> dict:
                 audio_btn,
                 speed_container,
                 sub_btn,
-                settings_btn,
                 *([pip_slot] if pip_slot is not None else []),
                 fv.VideoFullscreenButton(icon_color=ft.Colors.WHITE, icon_size=18.0),
             ],

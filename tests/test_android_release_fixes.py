@@ -405,7 +405,7 @@ class TestControlRefreshAndTitleLayout:
         p._update_title_width()
 
         expected = p._title_slot_width()
-        assert expected == 600.0
+        assert expected == 552.0
         for variant in p._control_variants:
             assert variant["title_slot"].width == expected
             variant["title_slot"].update.assert_called_once()

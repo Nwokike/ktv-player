@@ -742,7 +742,7 @@ class ImmersivePlayer(ft.Stack):
         page = self.safe_page
         width = getattr(page, "width", None)
         if isinstance(width, (int, float)) and width > 0:
-            button_slots = 3 if self.show_favorite_button else 2
+            button_slots = 4 if self.show_favorite_button else 3
             # 32 horizontal bar margin + compact icon buttons + spacing.
             reserve = 32 + button_slots * 48 + 24
             return max(72.0, float(width) - reserve)
