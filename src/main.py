@@ -235,41 +235,8 @@ class AppController:
         # flet doesn't hook with an event (Android killing the app while
         # hidden) — pairs with the 10s in-play checkpoints.
         page = self.page
-        _controller = self
-        _previous_lifecycle = page.on_app_lifecycle_state_change
-
-        def _on_lifecycle_save(e):
-            if getattr(e, "data", None) == "hidden":
-                logger.info("close-path: lifecycle hidden -> checkpoint save")
-                _controller._save_top_player_position()
-            # Coming back to the foreground is the moment that matters: the
-            # user often returns from the browser mid-checkout or after a
-            # renewal. Typed state — the event carries e.state, not data
-            # (data == "hidden" above matches nothing on flet 1.0.1; kept
-            # for the original intent, untouched).
-            if getattr(e, "state", None) in (
-                ft.AppLifecycleState.RESUME,
-                ft.AppLifecycleState.SHOW,
-            ):
-                premium = getattr(_controller, "premium", None)
-                if premium is not None:
-                    page.run_task(premium.reconcile_if_due)
-                ad_service = getattr(_controller, "ad_service", None)
-                if ad_service is not None and not state.is_premium:
-                    page.run_task(ad_service.refresh_consent_on_resume)
-            if _previous_lifecycle is not None:
-                result = _previous_lifecycle(e)
-                if hasattr(result, "__await__"):
-                    # run_task takes a coroutine FUNCTION; handing it the
-                    # already-created coroutine raised TypeError and leaked
-                    # an un-awaited coroutine.
-                    async def _await_previous():
-                        with contextlib.suppress(Exception):
-                            await result
-
-                    page.run_task(_await_previous)
-
-        page.on_app_lifecycle_state_change = _on_lifecycle_save
+        self._previous_lifecycle = page.on_app_lifecycle_state_change
+        page.on_app_lifecycle_state_change = self._on_lifecycle_save
 
         # Mount component frontend — AppShell manages routing, theme, nav.
         from app_shell import AppShell
@@ -344,6 +311,44 @@ class AppController:
 
         show_version_dialog(self.page)
 
+    def _on_foreground(self) -> None:
+        """Refresh premium, ad consent and the update feed on foreground return."""
+        premium = getattr(self, "premium", None)
+        if premium is not None:
+            self.page.run_task(premium.reconcile_if_due)
+        ad_service = getattr(self, "ad_service", None)
+        if ad_service is not None and not state.is_premium:
+            self.page.run_task(ad_service.refresh_consent_on_resume)
+        self.page.run_task(self.check_for_updates)
+
+    def _on_lifecycle_save(self, e) -> None:
+        """Checkpoint on hide, refresh + check updates on foreground return."""
+        if getattr(e, "data", None) == "hidden":
+            logger.info("close-path: lifecycle hidden -> checkpoint save")
+            self._save_top_player_position()
+        # Coming back to the foreground is the moment that matters: the
+        # user often returns from the browser mid-checkout or after a
+        # renewal. Typed state — the event carries e.state, not data
+        # (data == "hidden" above matches nothing on flet 1.0.1; kept
+        # for the original intent, untouched).
+        if getattr(e, "state", None) in (
+            ft.AppLifecycleState.RESUME,
+            ft.AppLifecycleState.SHOW,
+        ):
+            self._on_foreground()
+        previous = getattr(self, "_previous_lifecycle", None)
+        if previous is not None:
+            result = previous(e)
+            if hasattr(result, "__await__"):
+                # run_task takes a coroutine FUNCTION; handing it the
+                # already-created coroutine raised TypeError and leaked
+                # an un-awaited coroutine.
+                async def _await_previous():
+                    with contextlib.suppress(Exception):
+                        await result
+
+                self.page.run_task(_await_previous)
+
     def _on_connectivity_change(self, e):
         from flet import ConnectivityType
 
@@ -370,6 +375,7 @@ class AppController:
                 notify(MSG_ONLINE)
             except Exception:
                 pass
+            self.page.run_task(self.check_for_updates)
 
     def _on_global_error(self, e):
         err_data = e.data if hasattr(e, "data") else str(e)

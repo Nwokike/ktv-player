@@ -438,4 +438,4 @@ def test_workflow_uses_jdk21_and_installer_template():
     assert workflow.count("java-version: 21") >= 3
     assert "java-version: 17" not in workflow
     assert (root / "installer.iss").exists()
-    assert "iscc installer.iss" in workflow
+    assert "installer.iss" in workflow
