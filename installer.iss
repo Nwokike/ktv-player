@@ -37,6 +37,10 @@ OutputBaseFilename=KTV_Player_Setup
 SolidCompression=yes
 CloseApplications=yes
 AppMutex=KTVPlayer_Mutex
+#ifdef Signed
+SignTool=ddgssign
+SignedUninstaller=yes
+#endif
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\app"; Check: IsUpgrade
